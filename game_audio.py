@@ -110,8 +110,9 @@ def suppress_track(src, dst, ffmpeg, track, cut_db=CUT_DB, sr=SR):
             maps += ["-map", "0:a:%d" % i]
     with open(script, "w", encoding="utf-8") as fh:
         fh.write(";".join(lines) if lines else "anull")
+    from media_tools import filter_complex_file_option
     cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-           "-i", src, "-filter_complex_script", script] + maps + [
+           "-i", src, filter_complex_file_option(ffmpeg), script] + maps + [
            "-map", "0:v", "-c:v", "copy",
            "-c:a", "aac", "-b:a", "192k",
            "-movflags", "+faststart", dst]

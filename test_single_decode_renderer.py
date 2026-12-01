@@ -40,7 +40,8 @@ class SingleDecodeRendererTest(unittest.TestCase):
             self.assertEqual(1, sum(
                 command[index + 1] == source
                 for index, value in enumerate(command[:-1]) if value == "-i"))
-            self.assertIn("-filter_complex_script", command)
+            self.assertTrue(any(option in command for option in (
+                "-/filter_complex", "-filter_complex_script")))
             self.assertNotIn("-filter_complex", command)
             self.assertEqual(2.5, duration)
             self.assertTrue(all(path in command for path in stems))

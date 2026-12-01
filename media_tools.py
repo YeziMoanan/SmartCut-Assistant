@@ -4,7 +4,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
+from functools import lru_cache
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -105,6 +107,36 @@ def tool_version(pair: MediaTools, timeout=4) -> str:
         raise MediaToolsError(f"两个媒体工具版本或库构建不一致：ffmpeg {identities[0][0]}，"
                               f"ffprobe {identities[1][0]}。请选择同一发行构建。")
     return identities[0][0]
+
+
+def filter_complex_file_option(ffmpeg: str | os.PathLike) -> str:
+    """Select the supported FFmpeg option for loading a filter graph from a file.
+
+    New FFmpeg builds use the slash-prefixed option; older builds expose the
+    deprecated filter_complex_script option. Probe help once per executable
+    and retain the result for the life of the process.
+    """
+    executable = os.fspath(ffmpeg)
+    located = shutil.which(executable) or executable
+    return _filter_complex_file_option(os.path.normcase(os.path.realpath(located)))
+
+
+@lru_cache(maxsize=32)
+def _filter_complex_file_option(executable: str) -> str:
+    try:
+        proc = subprocess.run(
+            [executable, "-hide_banner", "-h", "full"], capture_output=True,
+            text=True, encoding="utf-8", errors="replace", timeout=8,
+            check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.TimeoutExpired):
+        # Keep working with older tools if capability discovery is unavailable.
+        return "-filter_complex_script"
+    if proc.returncode != 0:
+        return "-filter_complex_script"
+    if re.search(r"(?m)^\s*-filter_complex_script(?:\s|$)",
+                 (proc.stdout or "") + "\n" + (proc.stderr or "")):
+        return "-filter_complex_script"
+    return "-/filter_complex"
 
 
 def describe_tools(home=None, *, configured_dir=None):

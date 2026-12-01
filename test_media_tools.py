@@ -5,7 +5,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from media_tools import MediaToolsError, describe_tools, resolve_tools, tool_version
+from media_tools import (
+    MediaToolsError, describe_tools, filter_complex_file_option, resolve_tools,
+    tool_version,
+)
 
 
 class MediaToolsTests(unittest.TestCase):
@@ -79,3 +82,20 @@ class MediaToolsTests(unittest.TestCase):
             report = describe_tools(self.root, configured_dir=str(pair_dir))
         for text in ("8.0", pair.ffmpeg, pair.ffprobe, "字幕烧录：有", "libx264：有", "NVENC 编码器：无"):
             self.assertIn(text, report)
+
+    def test_filter_complex_file_option_supports_old_and_new_ffmpeg(self):
+        class Result:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        with patch("media_tools.subprocess.run", return_value=Result()) as run:
+            self.assertEqual("-/filter_complex", filter_complex_file_option(
+                self.root / "new-ffmpeg"))
+            self.assertEqual([str(self.root / "new-ffmpeg"), "-hide_banner", "-h", "full"],
+                             run.call_args.args[0])
+
+        Result.stdout = "Options:\n -filter_complex_script filename\n"
+        with patch("media_tools.subprocess.run", return_value=Result()):
+            self.assertEqual("-filter_complex_script", filter_complex_file_option(
+                self.root / "legacy-ffmpeg"))

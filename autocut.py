@@ -2496,7 +2496,8 @@ def _single_branch_timeline_cmd(ff, src, pieces, out, r, fps, scale,
         with open(filter_script_path, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(filter_graph)
             handle.write("\n")
-        command += ["-filter_complex_script", filter_script_path]
+        from media_tools import filter_complex_file_option
+        command += [filter_complex_file_option(ff), filter_script_path]
     else:
         command += ["-filter_complex", filter_graph]
     if progress_path:
@@ -2539,8 +2540,9 @@ def _single_timeline_cmd(ff, src, pieces, out, r, fps, scale, tracks=None,
                       newline="\n") as handle:
                 handle.write(graph)
                 handle.write("\n")
+            from media_tools import filter_complex_file_option
             command[position:position + 2] = [
-                "-filter_complex_script", filter_script_path]
+                filter_complex_file_option(ff), filter_script_path]
         return command, duration
     return _single_branch_timeline_cmd(
         ff, src, pieces, out, r, fps, scale, tracks=tracks,
