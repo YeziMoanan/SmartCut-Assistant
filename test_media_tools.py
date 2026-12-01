@@ -92,7 +92,8 @@ class MediaToolsTests(unittest.TestCase):
         with patch("media_tools.subprocess.run", return_value=Result()) as run:
             self.assertEqual("-/filter_complex", filter_complex_file_option(
                 self.root / "new-ffmpeg"))
-            self.assertEqual([str(self.root / "new-ffmpeg"), "-hide_banner", "-h", "full"],
+            self.assertEqual([os.path.normcase(os.path.realpath(
+                self.root / "new-ffmpeg")), "-hide_banner", "-h", "full"],
                              run.call_args.args[0])
 
         Result.stdout = "Options:\n -filter_complex_script filename\n"
