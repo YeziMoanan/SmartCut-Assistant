@@ -90,6 +90,10 @@ kb/术语_统计.txt
 # Local configuration and credentials. The clean llm/bgm/editor-model files
 # in this repository are versioned product defaults, not a user's settings.
 conf/settings.json
+conf/*.json.last-good
+conf/*.json.corrupt-*.bak
+conf/*.json.lock
+conf/.*.json-*.tmp
 conf/director_memory.json
 conf/*.local.json
 conf/*secret*.json

@@ -12,15 +12,24 @@ import pr_bridge_installer as bridge
 
 
 class OneClickInstallerTests(unittest.TestCase):
-    def test_packaged_script_command_uses_exe_self_bootstrap(self):
-        with mock.patch.object(installer, "FROZEN_APP", True), \
-                mock.patch.object(sys, "executable", r"C:\\SmartCut\\智能剪辑助手.exe"):
-            self.assertEqual(
-                [r"C:\\SmartCut\\智能剪辑助手.exe", "--run-script",
-                 r"C:\\SmartCut\\fetch_model.py", "large-v3-turbo"],
-                installer.script_command(
-                    r"C:\\SmartCut\\fetch_model.py", "large-v3-turbo"),
-            )
+    def test_helpers_run_in_the_installation_venv(self):
+        script = str(Path(installer.BASE, "fetch_model.py"))
+        with mock.patch.object(sys, "frozen", True, create=True):
+            self.assertEqual([installer.VENV_PY, script, "large-v3-turbo"],
+                             installer.script_command(script, "large-v3-turbo"))
+
+    def test_directory_setup_runs_the_target_script_with_the_selected_python(self):
+        import 安装器 as directory_installer
+        with tempfile.TemporaryDirectory() as temp:
+            script = Path(temp, "installer.py")
+            script.touch()
+            with mock.patch.object(directory_installer.subprocess, "Popen") as start:
+                start.return_value.stdout = []
+                start.return_value.wait.return_value = 0
+                self.assertTrue(directory_installer.run_setup(temp, ["--no-model"], lambda _: None))
+                self.assertEqual([sys.executable, str(script), "--no-launch", "--no-model"],
+                                 start.call_args.args[0])
+                self.assertEqual(temp, start.call_args.kwargs["cwd"])
 
     def test_default_local_model_is_single_8b_tier(self):
         self.assertEqual("smart", llm_config.active_tier(llm_config.DEFAULTS))
@@ -96,17 +105,15 @@ class OneClickInstallerTests(unittest.TestCase):
         batch = (root / "安装并启动.bat").read_text(encoding="utf-8")
         setup = (root / "setup_windows.ps1").read_text(encoding="utf-8")
         choose = (root / "安装到指定目录.bat").read_text(encoding="utf-8")
-        directory_installer = (root / "安装器.py").read_text(encoding="utf-8")
         self.assertTrue(batch.isascii())
         self.assertNotIn("for %%", batch.lower())
         self.assertIn('setup_windows.ps1', batch)
         self.assertIn("[switch]$NoPremierePlugin", setup)
-        self.assertIn("'--run-script'", setup)
+        self.assertNotIn("$packagedReady", setup)
         self.assertIn("3.12.10", setup)
         self.assertIn("Python Software Foundation", setup)
         self.assertIn("$process.ExitCode", setup)
         self.assertIn("-ChooseInstallDirectory", choose)
-        self.assertIn('"--run-script", inst, "--no-launch"', directory_installer)
         self.assertNotIn("$argsList += '--no-launch'", setup)
 
 

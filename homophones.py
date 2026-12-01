@@ -96,7 +96,8 @@ def main():
     src = r"D:\Media\demo_input.mp4"
     wav = os.path.join(BASE, "data", "_homophone.wav")
     import subprocess
-    subprocess.run([os.path.join(BASE, "bin", "ffmpeg.exe"),
+    from media_tools import resolve_tools
+    subprocess.run([resolve_tools().ffmpeg,
                     "-hide_banner", "-loglevel", "error", "-y",
                     "-i", src, "-map", "0:a:1", "-ac", "1", "-ar", "16000",
                     wav], capture_output=True)

@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import subprocess
 import sys
 import urllib.parse
@@ -83,13 +82,6 @@ def load_cuts():
         return []
 
 
-def _overlaps(start, end, cuts):
-    for a, b in cuts:
-        if min(end, b) - max(start, a) > 0.05:
-            return True
-    return False
-
-
 def split_clip(clip, cuts):
     """把一个片段按删除区间切成若干保留段（素材时间）。
 
@@ -129,7 +121,8 @@ def _extract_audio_stream(src, stream_index, out_dir):
     out = os.path.join(out_dir, "stream_%d.m4a" % (stream_index + 1))
     if os.path.isfile(out) and os.path.getsize(out) > 1024:
         return out
-    ffmpeg = os.path.join(BASE, "bin", "ffmpeg.exe")
+    from media_tools import resolve_tools
+    ffmpeg = resolve_tools().ffmpeg
     try:
         subprocess.run(
             [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",

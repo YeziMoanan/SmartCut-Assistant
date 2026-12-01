@@ -48,8 +48,8 @@ class ModelEditorEntrypointTests(unittest.TestCase):
     def test_queue_auto_cut_uses_model_editor(self):
         self._assert_all_autopilot_calls_use_model_editor("ui_queue.py")
 
-    def test_legacy_card_auto_task_uses_model_editor(self):
-        self._assert_all_autopilot_calls_use_model_editor("cards_ui.py")
+    def test_compatibility_cli_uses_model_editor(self):
+        self._assert_all_autopilot_calls_use_model_editor("autoedit.py")
 
 
 class FrozenHomeTests(unittest.TestCase):
@@ -104,11 +104,11 @@ class FrozenHomeTests(unittest.TestCase):
                     "from pathlib import Path",
                     "sys.frozen = True",
                     "sys.executable = os.environ['SMARTCUT_TEST_EXE']",
-                    "import autoedit_qt, ui_autoedit, terms",
+                    "import autoedit_qt, cards_ui, terms",
                     "home = Path(os.environ['SMARTCUT_TEST_HOME'])",
                     "assert Path(autoedit_qt.BASE) == home",
-                    "assert Path(ui_autoedit.BASE) == home",
-                    "assert ui_autoedit._load_prefs()['out_dir'] == str(home / 'chosen-output')",
+                    "assert Path(cards_ui._app_home()) == home",
+                    "assert cards_ui.load_settings()['out_autocut'] == str(home / 'chosen-output')",
                     "assert terms.load(force=True)['terms'] == {'用户词典'}",
                     "assert Path(terms.dict_path()) == home / 'conf/asr_terms.txt'",
                     "print('portable-ui-paths-ok')",
@@ -122,28 +122,13 @@ class FrozenHomeTests(unittest.TestCase):
 
 
 class PackagingManifestTests(unittest.TestCase):
-    def test_build_script_and_spec_include_model_editor(self):
-        _path, build_tree = _tree(os.path.join("build_tools", "build_app.py"))
-        build_literals = {node.value for node in ast.walk(build_tree)
-                          if isinstance(node, ast.Constant)
-                          and isinstance(node.value, str)}
-        self.assertIn("model_editor", build_literals)
-
-        _path, spec_tree = _tree(os.path.join("build_tools", "智能剪辑助手.spec"))
-        spec_literals = {node.value for node in ast.walk(spec_tree)
-                         if isinstance(node, ast.Constant)
-                         and isinstance(node.value, str)}
-        self.assertIn("model_editor", spec_literals)
-
-    def test_release_staleness_check_covers_new_editing_chain(self):
-        _path, tree = _tree("make_release.py")
-        literals = {node.value for node in ast.walk(tree)
-                    if isinstance(node, ast.Constant)
-                    and isinstance(node.value, str)}
-        for filename in (
-                "model_editor.py", "autoedit.py", "ui_autoedit.py",
-                "autoedit_qt.py", "ui_main_v2.py", "llm_bridge.py"):
-            self.assertIn(filename, literals)
+    def test_source_inventory_includes_canonical_workflow_and_its_modules(self):
+        import release_policy
+        names = set(release_policy.inventory(BASE)["files"])
+        for name in ("model_editor.py", "autoedit.py", "ui_main.py", "workflow_request.py",
+                     "workflow_editorial.py", "workflow_delivery.py", "ui/llm_bridge.py"):
+            self.assertIn(name, names)
+        self.assertFalse(any(name.endswith((".whl", ".spec", ".exe", ".dll")) for name in names))
 
 
 if __name__ == "__main__":

@@ -151,18 +151,17 @@ class RemoteContractTests(unittest.TestCase):
         self.assertIn("专业词及短句均为speech", sent.call_args.args[1])
 
     def test_subtitle_grouping_and_fixed_count_are_validated(self):
-        import sync_server
         client = self.client("analyst")
         user = "1: 0~1 你好\n2: 1~2 世界"
         with mock.patch.object(client, "_send", side_effect=[
                 '{"groups":[[1],[1]],"reason":"重复"}',
                 '{"groups":[[1,2]],"reason":"合并"}']) as sent:
-            answer = client.chat(sync_server.POLISH_SYS, user)
+            answer = client.chat(contracts.PROMPTS["subtitle_groups"], user)
         self.assertEqual([[1, 2]], json.loads(answer)["groups"])
         self.assertEqual(2, sent.call_count)
         with mock.patch.object(client, "_send", side_effect=[
                 '{"fixed":["你好"]}', '{"fixed":["你好","世界"]}']) as sent:
-            answer = client.chat(sync_server.CALIBRATE_SYS, "1 | 0~1 | 你好\n2 | 1~2 | 世界")
+            answer = client.chat(contracts.PROMPTS["subtitle_fixed"], "1 | 0~1 | 你好\n2 | 1~2 | 世界")
         self.assertEqual(2, len(json.loads(answer)["fixed"]))
 
     def test_proofread_contract_keeps_only_writable_numbered_rows(self):
@@ -317,25 +316,17 @@ class FailureAndCacheTests(unittest.TestCase):
         server.chat.return_value = "结果：通\n理由：没有断裂\n缺口：无"
         self.assertEqual("通", longchain.judge("前文", "删除", "后文", server=server)["result"])
 
-    def test_legacy_auto_cut_worker_stops_after_remote_writer_failure(self):
-        import cards_ui
-        import autocut
-        data = {"duration": 20, "analysis": {}, "segments": [[0, 2, "做机器"]],
-                "script": {"cut_level": "medium", "keep_ratio": 0.75,
-                           "mode": "gameplay", "sections": [{}], "backend_signature": "local"}}
-        worker = cards_ui.AutoCutWorker("unused", "unused.mp4", edit_mode="gameplay")
-        errors = []
-        worker.err.connect(errors.append)
-        with mock.patch("cards_ui.load_settings", return_value={"cut_keep_percent": 75, "keep_ratio": 0.75}), \
-                mock.patch("autocut.load_index", return_value=data), \
-                mock.patch("autocut.load_conf", return_value={}), \
-                mock.patch("llm_gateway.backend_signature", return_value="api:test"), \
-                mock.patch("script_writer.build", side_effect=llm_gateway.APIRequestError("remote failed")), \
-                mock.patch("autocut.render") as render, \
-                mock.patch("builtins.open", mock.mock_open()):
+    def test_desktop_worker_reports_workflow_error_without_delivery(self):
+        import ui_main
+        worker = ui_main.CutWorker("unused.mp4", mode="gameplay")
+        errors, outputs = [], []
+        worker.failed.connect(errors.append)
+        worker.done.connect(outputs.append)
+        with mock.patch("memory_config.load_config", return_value={"enabled": False}), \
+                mock.patch("autopilot.run_one", side_effect=llm_gateway.APIRequestError("remote failed")):
             worker.run()
-        render.assert_not_called()
-        self.assertTrue(errors and "APIRequestError" in errors[0])
+        self.assertEqual([], outputs)
+        self.assertTrue(errors and "remote failed" in errors[0])
 
     def test_legacy_retake_outer_handlers_cannot_swallow_remote_error(self):
         import autocut

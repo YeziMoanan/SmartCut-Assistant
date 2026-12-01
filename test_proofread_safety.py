@@ -186,6 +186,23 @@ class RemoteContractSafetyTests(unittest.TestCase):
 
 
 class ProofreadPersistenceTests(unittest.TestCase):
+    def test_edit_during_model_call_cannot_be_overwritten(self):
+        import state_store
+        with tempfile.TemporaryDirectory() as temp:
+            path = os.path.join(temp, "index.json")
+            state_store.replace(path, {"segments": [[0, 2, "浮酸"]]})
+
+            def edit_during_model_call(*_args, **_kwargs):
+                state_store.update_index(path, lambda d: {**d, "segments": [[0, 2, "人工修改"]]})
+                return {"s000001": "氟酸"}, {}
+
+            with mock.patch.object(proofread, "Server"), \
+                    mock.patch.object(proofread, "correct_texts", side_effect=edit_during_model_call), \
+                    mock.patch.object(proofread, "load_resources", return_value=("", set(), [])):
+                with self.assertRaises(state_store.StateConflict):
+                    proofread.main([path])
+            self.assertEqual({"segments": [[0, 2, "人工修改"]]}, state_store.read(path))
+
     def test_main_writes_parallel_segment_timeline_without_overwriting_raw(self):
         source = {
             "name": "sample",

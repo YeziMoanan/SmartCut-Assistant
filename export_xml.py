@@ -33,7 +33,8 @@ SAMPLE_RATE = 48000
 
 def _audio_stream_count(src: str) -> int:
     """素材有几条音频流——多音轨要原样带进 XML。"""
-    ffprobe = os.path.join(BASE, "bin", "ffprobe.exe")
+    from media_tools import resolve_tools
+    ffprobe = resolve_tools().ffprobe
     try:
         done = subprocess.run(
             [ffprobe, "-v", "error", "-select_streams", "a",

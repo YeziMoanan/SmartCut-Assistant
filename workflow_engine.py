@@ -208,11 +208,13 @@ class SerialExecutor:
             self,
             handlers: Mapping[str, StageHandler],
             memory: Optional[WorkflowMemory] = None,
-            stage_specs: Optional[Mapping[str, StageSpec]] = None) -> None:
+            stage_specs: Optional[Mapping[str, StageSpec]] = None, *,
+            reusable=None) -> None:
         self.handlers = dict(handlers)
         self.memory = memory
         self.stage_specs = dict(stage_specs or STAGES)
         self._run_lock = threading.Lock()
+        self.reusable = reusable
 
     def _state(self, task_id: str, stage: str) -> Optional[Mapping[str, Any]]:
         if self.memory is None:
@@ -240,6 +242,7 @@ class SerialExecutor:
         outputs: Dict[str, StageResult] = {}
 
         with self._run_lock:
+            invalidated = set()
             for stage_name in task.stages:
                 spec = self.stage_specs[stage_name]
                 state = self._state(task.task_id, stage_name)
@@ -248,7 +251,8 @@ class SerialExecutor:
                 signature_matches = (not expected_signature or
                                      state_metadata.get("run_signature") == expected_signature)
                 if (spec.idempotent and state and state.get("status") == "completed"
-                        and signature_matches):
+                        and signature_matches and not invalidated.intersection(spec.dependencies)
+                        and (self.reusable is None or self.reusable(stage_name, state))):
                     result = StageResult(
                         artifact_id=state.get("output_artifact_id"),
                         payload=state.get("payload"),
@@ -258,6 +262,7 @@ class SerialExecutor:
                     completed.append(stage_name)
                     continue
 
+                invalidated.add(stage_name)
                 dependency_states = set(completed)
                 missing = [name for name in spec.dependencies
                            if name not in dependency_states]

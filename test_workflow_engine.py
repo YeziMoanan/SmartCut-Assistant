@@ -58,6 +58,16 @@ class WorkflowEngineTests(unittest.TestCase):
         self.assertEqual(["analyze"], calls)
         self.assertEqual(("analyze",), result.completed_stages)
 
+    def test_lost_render_invalidates_already_completed_finalize(self):
+        calls, memory = [], InMemoryWorkflowMemory()
+        task = TaskSpec("missing-output", "source.mp4")
+        SerialExecutor(handlers(calls), memory).run(task)
+        calls.clear()
+        runner = SerialExecutor(handlers(calls), memory,
+                                reusable=lambda stage, _: stage != "renderer")
+        self.assertEqual("completed", runner.run(task).status)
+        self.assertEqual(["renderer", "finalize"], calls)
+
     def test_failure_blocks_every_downstream_stage(self):
         calls = []
         memory = InMemoryWorkflowMemory()

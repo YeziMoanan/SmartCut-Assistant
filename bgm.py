@@ -30,7 +30,7 @@ except Exception:
 
 
 import argparse
-import json
+import state_store
 import os
 import random
 import subprocess
@@ -77,38 +77,25 @@ DEFAULT_CONF = {
 }
 
 
-def load_conf(path=None):
-    cfg = dict(DEFAULT_CONF)
+def load_conf(path=None, *, notify=None):
     p = path or CONF_PATH
-    try:
-        if os.path.isfile(p):
-            with open(p, encoding="utf-8") as fh:
-                user = json.load(fh)
-            if isinstance(user, dict):
-                cfg.update({k: str(v) for k, v in user.items()})
-    except Exception:  # noqa: BLE001
-        pass
-    return cfg
+    raw = state_store.read(p, notify=notify)
+    conf = state_store.Settings(raw, DEFAULT_CONF)
+    conf.update({k: str(v) for k, v in raw.items()})
+    return conf
 
 
 def save_default_conf(path=None):
     p = path or CONF_PATH
-    os.makedirs(os.path.dirname(p), exist_ok=True)
-    with open(p, "w", encoding="utf-8") as fh:
-        json.dump(DEFAULT_CONF, fh, ensure_ascii=False, indent=2)
+    state_store.replace(p, DEFAULT_CONF, indent=2)
     return p
 
 
-def save_conf(patch, path=None):
+def save_conf(patch, path=None, *, baseline=None, notify=None):
     """只改传进来的那几项，其余保持原样（界面上换曲库目录用）。"""
     p = path or CONF_PATH
-    cfg = load_conf(p)
-    for k, v in (patch or {}).items():
-        cfg[k] = str(v)
-    os.makedirs(os.path.dirname(p), exist_ok=True)
-    with open(p, "w", encoding="utf-8") as fh:
-        json.dump(cfg, fh, ensure_ascii=False, indent=2)
-    return cfg
+    return state_store.patch(p, {k: str(v) for k, v in (patch or {}).items()},
+                             baseline=baseline, defaults=DEFAULT_CONF, notify=notify)
 
 
 def list_tracks(folder=None):
@@ -586,11 +573,9 @@ def attach(video_path, out_path=None, conf=None, log=print, pick=None,
 
 
 def _duration(path):
+    from media_tools import resolve_tools
+    exe = resolve_tools().ffprobe
     try:
-        ff = indexer.find_ffmpeg()
-        exe = os.path.join(os.path.dirname(ff), "ffprobe.exe")
-        if not os.path.isfile(exe):
-            exe = "ffprobe"
         r = subprocess.run([exe, "-v", "error", "-show_entries",
                             "format=duration", "-of", "csv=p=0", path],
                            capture_output=True, text=True, errors="replace",

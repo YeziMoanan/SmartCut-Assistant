@@ -194,14 +194,15 @@ class AsrProfileCacheTests(unittest.TestCase):
         with mock.patch("llm_gateway.api_enabled", return_value=False):
             runtime = autopilot._WorkflowRun(
                 self.source, "medium", False, str(index_dir), logs.append,
-                False, None, self.home, False, False, None, "gameplay", "TASK")
-        completed = SimpleNamespace(returncode=0, stdout="rebuilt", stderr="")
+                False, [0], self.home, False, False, None, "gameplay", "TASK",
+                analysis_tracks=[2, 1])
         data = {"duration": 1.0, "segments": [], "cards": []}
         context = SimpleNamespace(cancel_check=lambda: None)
-        with mock.patch("winproc.run_hidden", return_value=completed) as run, \
+        with mock.patch.object(index, "index_video") as run, \
                 mock.patch.object(autocut, "load_index", return_value=data):
             runtime.analyze(context)
-        run.assert_called_once()
+        run.assert_called_once_with(self.source, str(index_dir), frame_step=2,
+                                    audio_stream=[2, 1], on_status=runtime.log, should_stop=None)
         self.assertTrue(any("asr_profile_missing" in message for message in logs))
 
 

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """SmartCut 智能剪辑助手 · 一站式安装器
 
-一次运行完成：准备运行环境 -> 下 ffmpeg -> 下语音模型和用户选中的唯一
+一次运行完成：准备运行环境 -> 准备并验证 FFmpeg/ffprobe -> 下语音模型和用户选中的唯一
 本地语言模型 -> 自动安装 Premiere 插件 -> 建桌面快捷方式 -> 启动程序。
 
 设计原则：**每一步都先看产物在不在，在就跳过**。所以中途断了、装失败了，
@@ -25,7 +25,6 @@ import shutil
 import zipfile
 import hashlib
 import subprocess
-import urllib.error
 import urllib.request
 
 from product_info import PRODUCT_NAME, VERSION, credits_plain_text
@@ -42,13 +41,13 @@ CONSTRAINT_FILE = os.path.join(BASE, "constraints-runtime.txt")
 STAMP = os.path.join(BASE, ".installed")
 DEPS_STAMP = os.path.join(VENV, ".smartcut-requirements.sha256")
 STARTER = os.path.join(BASE, "启动SmartCut.bat")
-FROZEN_APP = bool(getattr(sys, "frozen", False) and os.path.isfile(sys.executable))
+
 
 MIRROR = "https://pypi.tuna.tsinghua.edu.cn/simple"
 MIRROR_BACKUP = "https://mirrors.aliyun.com/pypi/simple"
 
-# 固定到已核验的 BtbN 自动构建。不使用 latest/gyan 滚动地址：
-# 那些地址的内容会原地变化，无法保证新电脑安装到同一份已验证程序。
+# 固定到已核验的 BtbN 构建，不使用内容会原地变化的 latest 地址。
+# 源码发布 ZIP 不携带这些二进制；首次安装只在没有可用工具时下载。
 FFMPEG_SOURCES = [
     (
         "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/"
@@ -120,36 +119,6 @@ def rule(title=""):
         log("=" * 62)
 
 
-def progress(label, done, total):
-    if total > 0:
-        pct = done * 100.0 / total
-        bar = "#" * int(pct / 4) + "-" * (25 - int(pct / 4))
-        sys.stdout.write("\r  %s [%s] %5.1f%%  %.0f/%.0f MB   "
-                         % (label, bar, pct, done / 1048576, total / 1048576))
-    else:
-        sys.stdout.write("\r  %s  %.0f MB   " % (label, done / 1048576))
-    sys.stdout.flush()
-
-
-def progress_done():
-    sys.stdout.write("\n")
-    sys.stdout.flush()
-
-
-def ask(prompt, default=True):
-    """没有交互终端时直接返回默认值（比如被计划任务唤起）。"""
-    if not sys.stdin or not sys.stdin.isatty():
-        return default
-    tail = " [Y/n] " if default else " [y/N] "
-    try:
-        ans = input("  " + prompt + tail).strip().lower()
-    except EOFError:
-        return default
-    if not ans:
-        return default
-    return ans in ("y", "yes", "是", "1")
-
-
 # --------------------------------------------------------------------------
 # 基础工具
 # --------------------------------------------------------------------------
@@ -169,9 +138,7 @@ def run(cmd, cwd=None, check=False, quiet=True):
 
 
 def script_command(script, *args):
-    """Run a project script from either the packaged EXE or source venv."""
-    if FROZEN_APP:
-        return [sys.executable, "--run-script", script, *map(str, args)]
+    """使用安装目录中的虚拟环境运行项目脚本。"""
     return [VENV_PY, script, *map(str, args)]
 
 
@@ -278,32 +245,6 @@ def venv_ok():
     return bool(v and v[:2] >= GOOD_PY)
 
 
-def use_bundled_runtime():
-    """包自带 Python 运行时（runtime\\python + .venv）时，直接修 pyvenv.cfg 用起来。
-
-    新电脑可能连 Python 都没装，所以 1.0.1 的包带运行时；这里优先用它，
-    不建环境、不联网、不 pip install。
-    """
-    base = os.path.join(BASE, "runtime", "python", "python.exe")
-    if not (os.path.isfile(base) and os.path.isfile(VENV_PY)):
-        return False
-    cfg = os.path.join(VENV, "pyvenv.cfg")
-    txt = ("home = %s\ninclude-system-site-packages = false\n"
-           "version = 3.14.4\nexecutable = %s\ncommand = portable\n"
-           % (os.path.join(BASE, "runtime", "python"), base))
-    try:
-        with open(cfg, "w", encoding="utf-8") as fh:
-            fh.write(txt)
-    except OSError:
-        return False
-    r = run([VENV_PY, "-c", "import faster_whisper, PySide6, cv2, numpy;print('ok')"])
-    if r.returncode == 0 and "ok" in (r.stdout or ""):
-        log("  使用包自带的 Python 运行时（本机无需安装 Python）")
-        return True
-    log("  自带运行时不可用，改为常规安装：%s" % (r.stderr or r.stdout or "")[-200:])
-    return False
-
-
 def ensure_venv(base_py):
     rule("第 1 步 / 共 5 步 · 建运行环境")
     if venv_ok():
@@ -329,17 +270,6 @@ def ensure_venv(base_py):
 # 步骤 2：依赖
 # --------------------------------------------------------------------------
 def deps_ok():
-    if FROZEN_APP:
-        try:
-            import av  # noqa: F401
-            import cv2  # noqa: F401
-            import numpy  # noqa: F401
-            import onnxruntime  # noqa: F401
-            import PySide6  # noqa: F401
-            import faster_whisper  # noqa: F401
-            return True
-        except ImportError:
-            return False
     if not os.path.isfile(VENV_PY):
         return False
     r = run([VENV_PY, "-c", "import faster_whisper, PySide6, cv2, numpy, av, "
@@ -459,12 +389,6 @@ def ensure_llm():
 
 def ensure_deps():
     rule("第 2 步 / 共 5 步 · 安装依赖（约 500 MB，需联网）")
-    if FROZEN_APP:
-        if deps_ok():
-            log("  成品程序已内置运行依赖，跳过 Python/venv/pip。")
-            return True
-        log("  [X] 成品程序运行库不完整，请重新下载完整 ZIP。")
-        return False
     if not os.path.isfile(REQ_FILE):
         log("  [X] 找不到 requirements.txt")
         return False
@@ -477,8 +401,6 @@ def ensure_deps():
 
     for mirror, label in ((MIRROR, "清华镜像"), (MIRROR_BACKUP, "阿里云镜像"), (None, "官方源")):
         log("  用%s安装 …" % label)
-        cmd = [VENV_PY, "-m", "pip", "install", "--upgrade", "pip", "-q"]
-        run(cmd)
         cmd = [VENV_PY, "-m", "pip", "install", "-r", REQ_FILE,
                "-c", CONSTRAINT_FILE, "--disable-pip-version-check", "--timeout", "60"]
         if mirror:
@@ -499,28 +421,56 @@ def ensure_deps():
 
 
 # --------------------------------------------------------------------------
-# 步骤 3：ffmpeg
+# 步骤 3：优先使用现有媒体工具；没有时下载固定且经过校验的构建。
 # --------------------------------------------------------------------------
-def ffmpeg_ok():
-    exe = os.path.join(BIN_DIR, "ffmpeg.exe")
-    probe = os.path.join(BIN_DIR, "ffprobe.exe")
-    if not (os.path.isfile(exe) and os.path.isfile(probe)):
-        return False
-    r = run([exe, "-version"])
-    return r.returncode == 0
+def _validate_media_pair(pair):
+    import media_tools
+    version = media_tools.tool_version(pair)
+    media_tools.validate_delivery_capabilities(pair)
+    return version
+
+
+def media_tool_status():
+    import media_tools
+    try:
+        pair = media_tools.resolve_tools()
+        version = _validate_media_pair(pair)
+    except media_tools.MediaToolsError as exc:
+        return False, "未就绪：%s。请在设置中选择含 ffmpeg 和 ffprobe 的目录。" % exc
+    return True, "%s | %s | %s" % (version, pair.ffmpeg, pair.ffprobe)
+
+
+def _explicit_media_tool_source():
+    """Return the explicit override that must be fixed instead of bypassed."""
+    if os.environ.get("SMARTCUT_FFMPEG_DIR", "").strip():
+        return "SMARTCUT_FFMPEG_DIR"
+    settings = os.path.join(BASE, "conf", "settings.json")
+    try:
+        with open(settings, encoding="utf-8-sig") as handle:
+            data = json.load(handle)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, TypeError):
+        return "conf/settings.json"
+    if not isinstance(data, dict):
+        return "conf/settings.json"
+    value = data.get("media_tools_dir", "")
+    if not isinstance(value, str):
+        return "conf/settings.json:media_tools_dir"
+    return "conf/settings.json:media_tools_dir" if value.strip() else None
 
 
 def _download(url, dest, label):
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        total = int(resp.headers.get("Content-Length") or 0)
+    with urllib.request.urlopen(req, timeout=120) as response:
+        total = int(response.headers.get("Content-Length") or 0)
         done = 0
-        with open(dest, "wb") as fh:
+        with open(dest, "wb") as handle:
             while True:
-                chunk = resp.read(1 << 20)
+                chunk = response.read(1 << 20)
                 if not chunk:
                     break
-                fh.write(chunk)
+                handle.write(chunk)
                 done += len(chunk)
                 progress(label, done, total)
     progress_done()
@@ -536,67 +486,81 @@ def _file_sha256(path):
 
 
 def _verified_download(path, expected_size, expected_sha256):
-    """下载件必须同时匹配固定字节数和 SHA256。"""
-    if not os.path.isfile(path):
-        return False
-    if os.path.getsize(path) != int(expected_size):
+    if not os.path.isfile(path) or os.path.getsize(path) != int(expected_size):
         return False
     return _file_sha256(path).lower() == str(expected_sha256).lower()
 
 
-def ensure_ffmpeg():
-    rule("第 3 步 / 共 5 步 · 准备 ffmpeg")
-    if ffmpeg_ok():
-        log("  已存在，跳过。")
-        return True
+def _extract_media_pair(archive, destination):
+    """Extract only the two expected executables, never archive paths."""
+    os.makedirs(destination, exist_ok=True)
+    with zipfile.ZipFile(archive) as zipped:
+        wanted = {}
+        for name in zipped.namelist():
+            base = os.path.basename(name).lower()
+            if base in ("ffmpeg.exe", "ffprobe.exe"):
+                wanted[base] = name
+        missing = sorted({"ffmpeg.exe", "ffprobe.exe"} - set(wanted))
+        if missing:
+            raise RuntimeError("压缩包缺少 %s" % "、".join(missing))
+        for base, name in wanted.items():
+            with zipped.open(name) as source, open(os.path.join(destination, base), "wb") as target:
+                shutil.copyfileobj(source, target)
 
+
+def _download_verified_media_tools():
+    import media_tools
     os.makedirs(BIN_DIR, exist_ok=True)
-    tmp_zip = os.path.join(BIN_DIR, "_ffmpeg_download.zip")
-
+    archive = os.path.join(BIN_DIR, "_ffmpeg_download.zip")
+    stage = os.path.join(BIN_DIR, "_ffmpeg_stage")
     for url, label, expected_size, expected_sha256 in FFMPEG_SOURCES:
+        shutil.rmtree(stage, ignore_errors=True)
         try:
-            log("  从 %s 下载（约 196 MB）…" % label)
-            _download(url, tmp_zip, "ffmpeg")
-            if not _verified_download(tmp_zip, expected_size, expected_sha256):
+            log("  从 %s 下载固定构建（约 196 MB）…" % label)
+            _download(url, archive, "ffmpeg")
+            if not _verified_download(archive, expected_size, expected_sha256):
                 raise RuntimeError("FFmpeg 大小或 SHA256 不匹配，拒绝解压")
-            log("  已通过固定 SHA256 校验。")
+            log("  下载件已通过固定字节数和 SHA256 校验，正在解压并验证能力 …")
+            _extract_media_pair(archive, stage)
+            pair = media_tools.MediaTools(
+                os.path.join(stage, "ffmpeg.exe"),
+                os.path.join(stage, "ffprobe.exe"),
+                label,
+            )
+            _validate_media_pair(pair)
+            for name in ("ffmpeg.exe", "ffprobe.exe"):
+                os.replace(os.path.join(stage, name), os.path.join(BIN_DIR, name))
+            return True
         except Exception as exc:  # noqa: BLE001
-            log("  下载失败：%s" % exc)
-            if os.path.exists(tmp_zip):
-                os.remove(tmp_zip)
-            continue
-
-        try:
-            log("  正在解压 …")
-            with zipfile.ZipFile(tmp_zip) as zf:
-                wanted = {}
-                for name in zf.namelist():
-                    base = os.path.basename(name).lower()
-                    if base in ("ffmpeg.exe", "ffprobe.exe"):
-                        wanted[base] = name
-                if "ffmpeg.exe" not in wanted:
-                    raise RuntimeError("压缩包里没有 ffmpeg.exe")
-                for base, name in wanted.items():
-                    with zf.open(name) as src, open(os.path.join(BIN_DIR, base), "wb") as dst:
-                        shutil.copyfileobj(src, dst)
-        except Exception as exc:  # noqa: BLE001
-            log("  解压失败：%s" % exc)
-            continue
+            log("  这个下载源未完成：%s" % exc)
         finally:
-            if os.path.exists(tmp_zip):
+            for path in (archive,):
                 try:
-                    os.remove(tmp_zip)
+                    if os.path.exists(path):
+                        os.remove(path)
                 except OSError:
                     pass
-
-        if ffmpeg_ok():
-            log("  ffmpeg 就绪。")
-            return True
-        log("  文件放下了但跑不起来，换下一个源。")
-
-    log("  [X] 所有源都失败。请手动下载后放到 bin\\ 目录：")
-    log("    请重试，或从项目文档中记录的固定 BtbN 版本安装。")
+            shutil.rmtree(stage, ignore_errors=True)
     return False
+
+
+def ensure_media_tools():
+    rule("第 3 步 / 共 5 步 · 准备并验证媒体工具")
+    ready, detail = media_tool_status()
+    log("  " + detail)
+    if ready:
+        log("  已有工具满足交付要求，跳过下载。")
+        return True
+    explicit = _explicit_media_tool_source()
+    if explicit:
+        log("  [X] %s 已显式指定媒体工具。请修正或清空该设置后重试；不会静默改用另一套。" % explicit)
+        return False
+    if not _download_verified_media_tools():
+        log("  [X] 固定 FFmpeg 构建下载、校验或能力检查失败。请重试，或在设置中选择自备完整构建。")
+        return False
+    ready, detail = media_tool_status()
+    log("  " + detail)
+    return ready
 
 
 # --------------------------------------------------------------------------
@@ -725,11 +689,10 @@ def ensure_shortcut():
         return True
 
     lnk = os.path.join(desktop, PRODUCT_NAME + ".lnk")
-    packaged = sys.executable if FROZEN_APP else ""
-    target = packaged or (STARTER if os.path.isfile(STARTER) else VENV_PYW)
-    arguments = "" if target in (packaged, STARTER) else os.path.join(BASE, "app_main.py")
+    target = STARTER if os.path.isfile(STARTER) else VENV_PYW
+    arguments = "" if target == STARTER else os.path.join(BASE, "app_main.py")
     icon_file = os.path.join(BASE, "assets", "icon.ico")
-    icon = icon_file if os.path.isfile(icon_file) else (packaged or VENV_PYW)
+    icon = icon_file if os.path.isfile(icon_file) else VENV_PYW
 
     def q(p):
         """PowerShell 单引号字符串；反斜杠必须保持原样，不能用 repr。"""
@@ -758,10 +721,6 @@ def ensure_shortcut():
 # --------------------------------------------------------------------------
 def launch():
     rule("启动")
-    if FROZEN_APP:
-        subprocess.Popen([sys.executable], cwd=BASE)
-        log("  已启动成品程序，窗口应该马上出来。")
-        return True
     if not os.path.isfile(VENV_PYW):
         log("  [X] 找不到 pythonw.exe，环境不完整。")
         return False
@@ -774,23 +733,20 @@ def health_check():
     rule("体检（不做任何改动）")
     items = []
 
-    if FROZEN_APP:
-        items.append(("成品运行环境", "OK（无需本机 Python）", True))
-    else:
-        v = py_version(VENV_PY) if os.path.isfile(VENV_PY) else None
-        items.append(("虚拟环境", "OK  Python %d.%d.%d" % v if v else "缺失", bool(v)))
-    items.append(("依赖包", "OK" if deps_ok() else "缺失", deps_ok()))
-    items.append(("ffmpeg", "OK  %s" % os.path.join(BIN_DIR, "ffmpeg.exe")
-                  if ffmpeg_ok() else "缺失", ffmpeg_ok()))
+    v = py_version(VENV_PY) if os.path.isfile(VENV_PY) else None
+    items.append(("虚拟环境", "OK  Python %d.%d.%d" % v if v else "缺失", bool(v)))
+    deps_ready = deps_ok()
+    items.append(("依赖包", "OK" if deps_ready else "缺失", deps_ready))
+    media_ready, detail = media_tool_status()
+    items.append(("FFmpeg / ffprobe", detail, media_ready))
     if has_nvidia():
         items.append(("GPU 运行库", "OK（识别走显卡）" if cuda_ok()
                       else "未装（识别走 CPU）", True))
     else:
         items.append(("GPU 运行库", "无 NVIDIA 显卡，走 CPU", True))
     selected_asr = selected_asr_model()
-    items.append(("语音模型·%s" % selected_asr,
-                  "OK" if model_ok(selected_asr) else "缺失",
-                  model_ok(selected_asr)))
+    asr_ready = model_ok(selected_asr)
+    items.append(("语音模型·%s" % selected_asr, "OK" if asr_ready else "缺失", asr_ready))
     items.append(("本地语言模型", "OK（字幕纠错可用）" if llm_ready()
                   else "未装（可选，字幕纠错用不了）", True))
     for name, state, ok in items:
@@ -825,29 +781,16 @@ def main():
     log("  装好之后，双击桌面上的「%s」即可。" % PRODUCT_NAME)
     log("  中途失败不要紧：再双击一次会从没做完的那步继续。")
 
-    # 成品 EXE 自己运行 installer.py 时，依赖已经在 _internal 中，不查找或
-    # 安装 Python，也不创建第二套 .venv。
-    if FROZEN_APP:
-        base_py = sys.executable
-        deps_ready = ensure_deps()
-    # 包自带运行时：直接用，不找本机 Python、不建环境、不联网
-    elif use_bundled_runtime():
-        base_py = os.path.join(BASE, "runtime", "python", "python.exe")
-        deps_ready = ensure_deps()
-    else:
-        base_py = ensure_base_python()
-        if not base_py:
-            return 1
-        if not ensure_venv(base_py):
-            return 1
-        deps_ready = ensure_deps()
-
-    if (not deps_ready and not FROZEN_APP and py_version(base_py)
-            and py_version(base_py)[:2] >= (3, 13)):
+    base_py = ensure_base_python()
+    if not base_py or not ensure_venv(base_py):
+        return 1
+    deps_ready = ensure_deps()
+    version = py_version(base_py) if not deps_ready else None
+    if version and version[:2] >= (3, 13):
         # 新版本 Python 偶尔有轮子还没跟上，退回 3.12 再试一次
         log()
         log("  当前 Python %d.%d 装依赖失败，改用 3.12 再试一次 …"
-            % (py_version(base_py)[0], py_version(base_py)[1]))
+            % version[:2])
         py312 = install_python_312()
         if py312:
             base_py = py312
@@ -856,7 +799,10 @@ def main():
                 deps_ready = ensure_deps()
     if not deps_ready:
         return 1
-    if not ensure_ffmpeg():
+    media_ready = ensure_media_tools()
+    if not media_ready:
+        log("  [X] 安装尚未完成：媒体工具未就绪，因此不会写入安装标记或启动程序。")
+        log("  请准备包含 libx264 和 libass 的完整 FFmpeg/ffprobe，配置后重新运行安装器。")
         return 1
 
     model_ok_all = True
@@ -878,7 +824,7 @@ def main():
     with open(STAMP, "w", encoding="utf-8") as fh:
         fh.write(time.strftime("%Y-%m-%d %H:%M:%S\n"))
 
-    rule("全部就绪")
+    rule("安装完成")
     if not model_ok_all:
         log("  注意：语音模型还没下完，第一次识别会等得久一些。")
     if not llm_ok:

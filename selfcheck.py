@@ -29,12 +29,10 @@ def run() -> tuple[list[str], list[str]]:
 
     # ffmpeg
     try:
-        import export as ex
-        ff = ex.find_ffmpeg()
-        if not ff or not os.path.isfile(ff):
-            errors.append("找不到 ffmpeg（bin\\ffmpeg.exe），无法分析/出片")
-    except Exception as exc:  # noqa: BLE001
-        errors.append("ffmpeg 检查失败：%s" % exc)
+        from media_tools import resolve_tools, tool_version
+        tool_version(resolve_tools())
+    except FileNotFoundError as exc:
+        errors.append(str(exc))
 
     # 语音模型
     mdir = os.path.join(base, "models", "large-v3-full")

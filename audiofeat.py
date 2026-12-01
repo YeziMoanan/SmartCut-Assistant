@@ -117,7 +117,8 @@ def cmd(idx_dir: str):
     """给已有索引用：算 seg_audio 并写回 index.json。"""
     import index as ix
     p = os.path.join(idx_dir, "index.json") if os.path.isdir(idx_dir) else idx_dir
-    data = json.load(open(p, encoding="utf-8"))
+    import state_store
+    data, revision = state_store.read(p, required=True, revision=True)
     segs = data.get("segments") or []
     if not segs:
         print("索引里没有台词，先建索引")
@@ -128,8 +129,7 @@ def cmd(idx_dir: str):
     rows = analyze_file(data["source"], segs, on_status=print)
     data["seg_audio"] = rows
     data["seg_audio_version"] = 1
-    with open(p, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, ensure_ascii=False)
+    state_store.replace(p, data, expected=revision)
     print("已写入 %d 句的声学特征：%s" % (len(rows), p))
     return 0
 

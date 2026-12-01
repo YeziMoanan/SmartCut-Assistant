@@ -4,8 +4,6 @@
 界面只做三件事：选文件 → 看它跑 → 看成片；autoedit.py 会统一路由到
 中立分析、编剧、模型剪辑师、边界、导演、渲染和最终门禁。
 
-为什么不用 tkinter：客户端是 PySide6 打包出来的 exe，打包时排除了 tkinter，
-而且这里要和主界面同一套皮肤。
 """
 from __future__ import annotations
 
@@ -14,11 +12,11 @@ import os
 import re
 import subprocess
 import sys
-import time
+from uuid import uuid4
 
-from PySide6.QtCore import QProcess, QTimer, Qt
+from PySide6.QtCore import QProcess, QTimer
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
+    QCheckBox, QComboBox, QDialog, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
     QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QVBoxLayout,
 )
 
@@ -41,9 +39,11 @@ class AutoEditDialog(QDialog):
         self.setMinimumSize(900, 640)
         self.path = ""
         self.proc = None
+        self.result_path = ""
         self.log_path = ""
         self.log_pos = 0
         self.out_path = ""
+        self.plan_path = ""
         self._build()
 
         self.timer = QTimer(self)
@@ -87,8 +87,10 @@ class AutoEditDialog(QDialog):
 
         bar.addWidget(QLabel("音轨"))
         self.cmb_track = QComboBox()
-        self.cmb_track.addItems(["0", "1", "2", "3", "4", "5"])
-        self.cmb_track.setFixedWidth(56)
+        self.cmb_track.addItem("沿用设置", None)
+        for ordinal in range(6):
+            self.cmb_track.addItem("音轨 %d" % (ordinal + 1), ordinal)
+        self.cmb_track.setMinimumWidth(80)
         bar.addWidget(self.cmb_track)
 
         bar.addWidget(QLabel("目标秒数"))
@@ -113,6 +115,22 @@ class AutoEditDialog(QDialog):
         bar.addWidget(self.btn_cancel)
         root.addLayout(bar)
 
+        options = QHBoxLayout()
+        from cards_ui import load_settings
+        cfg = load_settings()
+        self.burn = QCheckBox("烧录字幕")
+        self.music = QCheckBox("配 BGM")
+        self.loud = QCheckBox("响度均衡")
+        for widget, key, default in ((self.burn, "burn_subs", False),
+                                     (self.music, "bgm", True),
+                                     (self.loud, "loudness_norm", True)):
+            widget.setChecked(str(cfg.get(key, default)).lower() in ("1", "true"))
+            options.addWidget(widget)
+        self.output = QLineEdit(str(cfg.get("out_autocut", "")))
+        self.output.setPlaceholderText("输出目录（可留空）")
+        options.addWidget(self.output, 1)
+        root.addLayout(options)
+
         self.text = QPlainTextEdit()
         self.text.setReadOnly(True)
         self.text.setMaximumBlockCount(4000)
@@ -128,6 +146,11 @@ class AutoEditDialog(QDialog):
         self.lbl_status = QLabel("待命")
         self.lbl_status.setStyleSheet("color: %s;" % C["text2"])
         foot.addWidget(self.lbl_status)
+
+        self.btn_plan = QPushButton("查看剪辑计划")
+        self.btn_plan.setEnabled(False)
+        self.btn_plan.clicked.connect(self._show_plan)
+        foot.addWidget(self.btn_plan)
 
         self.btn_open = QPushButton("打开成片")
         self.btn_open.setEnabled(False)
@@ -164,13 +187,18 @@ class AutoEditDialog(QDialog):
         else:
             prog, args = sys.executable, ["--run-script", script]
         args.append(self.path)
-        track = self.cmb_track.currentText().strip()
-        if track:
-            args += ["--track", track]
+        track = self.cmb_track.currentData()
+        if track is not None:
+            args += ["--track", str(track)]
         target = self.ed_target.text().strip()
         if target:
             args += ["--target", target]
-        args += ["--log", self.log_path]
+        for widget, flag in ((self.burn, "--burn-subs"), (self.music, "--bgm"), (self.loud, "--loud")):
+            if widget.isChecked():
+                args.append(flag)
+        if self.output.text().strip():
+            args += ["--outdir", self.output.text().strip()]
+        args += ["--log", self.log_path, "--result", self.result_path]
         return prog, args
 
     def _start(self):
@@ -181,18 +209,16 @@ class AutoEditDialog(QDialog):
             return
         os.makedirs(DATA, exist_ok=True)
         os.makedirs(LOGS, exist_ok=True)
-        self.log_path = os.path.join(
-            LOGS, "autoedit_ui_%s.log" % time.strftime("%Y%m%d_%H%M%S"))
+        job_id = uuid4().hex
+        self.log_path = os.path.join(LOGS, "autoedit_%s.log" % job_id)
         self.log_pos = 0
+        self.result_path = os.path.join(DATA, "jobs", job_id + ".json")
         self.out_path = ""
+        self.plan_path = ""
+        self.btn_plan.setEnabled(False)
         self.text.clear()
         self.bar.setValue(0)
         self.btn_open.setEnabled(False)
-        try:                        # 旧结果不能当成这一次的
-            os.remove(os.path.join(DATA, "autoedit_last.json"))
-        except OSError:
-            pass
-
         prog, args = self._command()
         self.text.appendPlainText("执行：%s %s\n" % (os.path.basename(prog),
                                                     " ".join(args)))
@@ -248,20 +274,28 @@ class AutoEditDialog(QDialog):
         self._poll()
         self._reset_buttons()
         if code == 0:
-            result = os.path.join(DATA, "autoedit_last.json")
+            result = self.result_path
             try:
                 with open(result, encoding="utf-8") as handle:
                     data = json.load(handle)
                 self.out_path = str(data.get("out") or "")
             except (OSError, ValueError):
                 self.out_path = ""
-            self.bar.setValue(100)
-            self.lbl_status.setText("完成")
-            if self.out_path:
+            if os.path.isfile(self.out_path) and os.path.getsize(self.out_path):
+                self.bar.setValue(100)
+                result = data.get("result") or {}
+                problems = [str(item) for key in ("delivery_warnings", "director_degraded", "render_degraded")
+                            for item in (result.get(key) or [])]
+                self.lbl_status.setText("已出片，有待处理项" if problems else "完成")
+                for problem in problems:
+                    self.text.appendPlainText(problem)
+                self.plan_path = result.get("plan_path") or ""
+                self.btn_plan.setEnabled(bool(self.plan_path))
                 self.text.appendPlainText("\n成片：%s" % self.out_path)
                 self.btn_open.setEnabled(os.path.isfile(self.out_path))
             else:
-                self.text.appendPlainText("\n完成，但没找到成片记录。")
+                self.lbl_status.setText("未交付")
+                self.text.appendPlainText("\n未找到本次任务的有效成片。请查看任务日志。")
         else:
             self.lbl_status.setText("失败（退出码 %s）" % code)
             self.text.appendPlainText("\n剪辑失败，退出码 %s。日志：%s"
@@ -293,6 +327,31 @@ class AutoEditDialog(QDialog):
         if self.out_path and os.path.isfile(self.out_path):
             os.startfile(self.out_path)      # noqa: S606
 
+    def _show_plan(self):
+        try:
+            with open(self.plan_path, encoding="utf-8") as handle:
+                plan = json.load(handle)["plan"]
+            spans = plan["final_render_spans"]
+            decision = (plan.get("evidence") or {}).get("model_editor") or {}
+            lines = ["最终保留 %d 段，合计 %.1f 秒。" %
+                     (len(spans), sum(end - start for start, end in spans))]
+            if decision.get("reason"):
+                lines.append("剪辑师理由：" + str(decision["reason"]))
+            lines.extend("%d. %.2f – %.2f 秒" % (i, start, end)
+                         for i, (start, end) in enumerate(spans, 1))
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            QMessageBox.warning(self, "计划无法读取", str(exc))
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("剪辑计划 · 源素材时间")
+        dialog.resize(640, 460)
+        layout = QVBoxLayout(dialog)
+        detail = QPlainTextEdit()
+        detail.setReadOnly(True)
+        detail.setPlainText("\n".join(lines))
+        layout.addWidget(detail)
+        dialog.exec()
+
     # -- 关窗口 -------------------------------------------------------------
     def closeEvent(self, event):
         if self.proc is not None and self.proc.state() != QProcess.NotRunning:
@@ -304,19 +363,13 @@ class AutoEditDialog(QDialog):
             box.exec()
             if box.clickedButton() is yes:
                 self._cancel()
+            else:
+                event.ignore()
+                return
         self.timer.stop()
         super().closeEvent(event)
 
 
-def main():
-    from PySide6.QtWidgets import QApplication
-
-    app = QApplication(sys.argv)
-    ui_theme.apply(app)
-    dlg = AutoEditDialog(None)
-    dlg.show()
-    return app.exec()
-
-
 if __name__ == "__main__":
-    sys.exit(main())
+    from app_main import main
+    raise SystemExit(main())

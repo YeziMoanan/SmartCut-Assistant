@@ -91,10 +91,7 @@
     "export_stems": true,
     "workers": 3,
     "retries": 2,
-    "tracks": [
-      0,
-      1
-    ],
+    "tracks": null,
     "background_track": -1,
     "background_gain_db": -10.0,
     "seam_tone_hz": 4000.0,

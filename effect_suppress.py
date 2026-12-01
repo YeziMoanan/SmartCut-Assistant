@@ -120,9 +120,10 @@ def suppress_effects(src, dst, ffmpeg, sr=SR, cut_db=CUT_DB):
     script = os.path.join(tempfile.gettempdir(), "effect_suppress_graph.txt")
     with open(script, "w", encoding="utf-8") as fh:
         fh.write("[0:a]%s[a]" % graph)
+    from media_tools import filter_complex_file_option
     cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
            "-i", src, "-c:v", "copy",
-           "-filter_complex_script", script,
+           filter_complex_file_option(ffmpeg), script,
            "-map", "0:v", "-map", "[a]",
            "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
            "-movflags", "+faststart", dst]

@@ -10,15 +10,8 @@ if errorlevel 1 (
 )
 set "ROOT=%~dp0"
 
-if exist "%ROOT%SmartCut 智能剪辑助手.exe" (
-  set "TARGET=%ROOT%SmartCut 智能剪辑助手.exe"
-  goto :launch_exe
-)
-
-if exist "%ROOT%智能剪辑助手.exe" (
-  set "TARGET=%ROOT%智能剪辑助手.exe"
-  goto :launch_exe
-)
+if exist "%ROOT%智能剪辑助手.exe" echo [提示] 已忽略旧版 EXE。当前源码从 app_main.py 启动。
+if exist "%ROOT%SmartCut 智能剪辑助手.exe" echo [提示] 已忽略旧版 EXE。当前源码从 app_main.py 启动。
 
 if exist "%ROOT%.venv\Scripts\pythonw.exe" (
   goto :launch_python
@@ -30,13 +23,8 @@ set "RC=%errorlevel%"
 if not "%RC%"=="0" pause
 goto :exit
 
-:launch_exe
-start "" "%TARGET%"
-set "RC=%errorlevel%"
-goto :exit
-
 :launch_python
-start "" "%ROOT%.venv\Scripts\pythonw.exe" "%ROOT%app_main.py"
+start "" "%ROOT%.venv\Scripts\pythonw.exe" "%ROOT%app_main.py" %*
 set "RC=%errorlevel%"
 
 :exit

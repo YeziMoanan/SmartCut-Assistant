@@ -546,8 +546,8 @@ def build(index_path, on_log=print, should_stop=None, level="medium",
     level = cut_strength.level_for_ratio(keep_ratio)
     level = level if level in LEVEL_SCRIPT_RULES else "medium"
     mode = str(mode or "gameplay")
-    with open(index_path, encoding="utf-8") as handle:
-        data = json.load(handle)
+    import state_store
+    data, revision = state_store.read(index_path, required=True, revision=True)
     segs = data.get("segments") or []
     if not segs:
         on_log("没有台词数据，先重新分析素材")
@@ -565,8 +565,7 @@ def build(index_path, on_log=print, should_stop=None, level="medium",
             and cached.get("timeline_revision") == current_timeline_revision):
         data["script"] = cached
         data["script_variants"] = variants
-        with open(index_path, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, ensure_ascii=False, indent=1)
+        state_store.replace(index_path, data, expected=revision)
         on_log("剧本：复用%s力度缓存（%d 章）" % (level, len(cached["sections"])))
         return len(cached["sections"])
 
@@ -613,8 +612,7 @@ def build(index_path, on_log=print, should_stop=None, level="medium",
     variants[variant_key] = script
     data["script"] = script
     data["script_variants"] = variants
-    with open(index_path, "w", encoding="utf-8") as handle:
-        json.dump(data, handle, ensure_ascii=False, indent=1)
+    state_store.replace(index_path, data, expected=revision)
 
     # 同时写一份人能读的 Markdown，方便直接打开核对（以后目录可自定义）
     try:

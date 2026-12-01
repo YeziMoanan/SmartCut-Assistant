@@ -272,16 +272,8 @@ def combine(audio_score, visual_score, audio_weight=0.7):
 def _ffmpeg_path(ffmpeg=None):
     if ffmpeg:
         return ffmpeg
-    try:
-        import index as indexer
-        return indexer.find_ffmpeg()
-    except FileNotFoundError:
-        pass
-    for name in ("ffmpeg.exe", "ffmpeg"):
-        path = os.path.join(BASE, "bin", name)
-        if os.path.isfile(path):
-            return path
-    return "ffmpeg"
+    from media_tools import resolve_tools
+    return resolve_tools().ffmpeg
 
 
 def _check_cancel(should_cancel):

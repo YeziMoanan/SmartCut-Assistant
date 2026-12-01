@@ -392,7 +392,7 @@ class CardTile(QFrame):
         super().__init__(parent)
         _apply_style(self)
         self.card = card
-        self.cid = str(card.get("id") or card.get("start"))
+        self.cid = str(card.get("id", card.get("start")))
         self.setObjectName("tile")
         self.setFixedSize(254, 176)
         self.setCursor(Qt.PointingHandCursor)
@@ -433,7 +433,8 @@ class CardTile(QFrame):
         lay.addLayout(row)
 
     def mousePressEvent(self, ev):
-        self.clicked.emit(self.cid)
+        if ev.button() == Qt.LeftButton:
+            self.clicked.emit(self.cid)
         super().mousePressEvent(ev)
 
     def mouseDoubleClickEvent(self, ev):

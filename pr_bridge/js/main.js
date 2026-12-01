@@ -23,6 +23,7 @@ var smartLogCursor = 0;
 var audioTrackCount = 0;
 var audioTrackMuted = {};
 var audioTrackSelection = "";
+var audioSettingsBaseline = null;
 var logCount = 0;
 
 function $(id) { return document.getElementById(id); }
@@ -138,7 +139,6 @@ function normaliseAudioTracks(value) {
     if (!isFinite(number) || number < 1 || number > 64) { return null; }
     if (numbers.indexOf(number) < 0) { numbers.push(number); }
   }
-  numbers.sort(function (a, b) { return a - b; });
   return numbers.join(",");
 }
 
@@ -243,6 +243,9 @@ function toggleAudioTrackMenu(forceOpen) {
 
 function showAudioSettings(data) {
   if (!data) { return; }
+  audioSettingsBaseline = {tracks: data.tracks || "", output_mode: data.output_mode,
+                           keep_ratio: data.keep_ratio};
+  if (data.storage_notice) { log(data.storage_notice, "err"); }
   setAudioTrackSelection(data.tracks || "");
   if ($("keepRatioPercent")) {
     $("keepRatioPercent").value = Math.round(
@@ -304,11 +307,12 @@ function saveAudioSettings(done) {
   }
   var payload = JSON.stringify({
     tracks: tracks, output_mode: outputMode,
-    keep_ratio: Math.round(keepPercent) / 100
+    keep_ratio: Math.round(keepPercent) / 100, baseline: audioSettingsBaseline
   });
   xhrPost("/audio-settings", payload, function (status, text) {
     var data = parseJson(text);
     if (status !== 200 || !data || !data.ok) {
+      if (status === 409) { loadAudioSettings(true); }
       log("保存音轨设置失败：" +
           ((data && data.error) || "HTTP " + status), "err");
       if (done) { done(false, data); }

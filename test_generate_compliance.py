@@ -17,7 +17,7 @@ class ComplianceOverrideTests(unittest.TestCase):
         self.assertEqual("source-bootstrap", scope["mode"])
         self.assertIn("智能剪辑助手.exe", scope["excluded"])
         self.assertIn("_internal/", scope["excluded"])
-        self.assertIn("complete=true", scope["offline_binary_release_gate"])
+        self.assertIn("Unsupported", scope["offline_binary_release_gate"])
 
     def test_version_pinned_override_requires_matching_file_hash(self):
         with tempfile.TemporaryDirectory() as folder:

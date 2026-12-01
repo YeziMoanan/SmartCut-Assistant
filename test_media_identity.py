@@ -120,6 +120,59 @@ class MediaIdentityTests(unittest.TestCase):
         self.assertFalse(stale["reusable"])
         self.assertEqual("legacy_source_newer_than_index", stale["reason"])
 
+    def test_index_reuse_distinguishes_auto_explicit_order_and_legacy(self):
+        base = {"source": self.source, "source_identity": media_identity.source_identity(self.source),
+                "audio_stream_used": 0}
+        def check(requested, **saved):
+            return index.index_freshness({**base, **saved}, self.source,
+                                         analysis_tracks=requested)
+        self.assertTrue(check(None, analysis_tracks_requested=None)["reusable"])
+        self.assertTrue(check((2, 0), analysis_tracks_requested=[2, 0])["reusable"])
+        self.assertFalse(check((0, 2), analysis_tracks_requested=[2, 0])["reusable"])
+        self.assertFalse(check(None, analysis_tracks_requested=[0])["reusable"])
+        self.assertFalse(check((0,), analysis_tracks_requested=None)["reusable"])
+        for requested in (None, (0,)):
+            self.assertEqual("analysis_tracks_unknown", check(requested)["reason"])
+
+    def test_separate_analysis_request_invalidates_resume_without_changing_output(self):
+        from workflow_request import EditRequest
+        args = (self.source, "gameplay", "medium", None, [1, 0, 1],
+                workflow_engine.FULL_AUTO, False, False, False, False)
+        request = EditRequest.build(*args, analysis_tracks=[2, 0])
+        self.assertEqual((1, 0), request.tracks)
+        self.assertEqual((2, 0), request.metadata()["analysis_tracks"])
+        self.assertEqual(request.tracks, EditRequest.build(*args).analysis_tracks)
+        self.assertIsNone(EditRequest.build(*args, analysis_tracks=None).analysis_tracks)
+        signature = (self.source, self.tmp.name, "gameplay", "medium",
+                     [1, 0], False, False, False, workflow_engine.FULL_AUTO)
+        self.assertNotEqual(autopilot._run_signature(*signature, analysis_tracks=[2, 0]),
+                            autopilot._run_signature(*signature, analysis_tracks=[1, 0]))
+        self.assertNotEqual(autopilot._run_signature(*signature, analysis_tracks=None),
+                            autopilot._run_signature(*signature))
+
+    def test_resume_compares_normalized_output_directory(self):
+        signature = (self.source, self.tmp.name, "gameplay", "medium",
+                     None, False, False, False, workflow_engine.FULL_AUTO)
+        one = os.path.join(self.tmp.name, "one")
+        two = os.path.join(self.tmp.name, "two")
+        self.assertEqual(autopilot._run_signature(*signature, output_dir=one),
+                         autopilot._run_signature(*signature, output_dir=os.path.join(one, ".")))
+        self.assertNotEqual(autopilot._run_signature(*signature, output_dir=one),
+                            autopilot._run_signature(*signature, output_dir=two))
+
+    def test_track_settings_precedence_legacy_migration_and_explicit_clear(self):
+        import audio_selection
+        import state_store
+        folder = os.path.join(self.tmp.name, "conf")
+        state_store.patch(os.path.join(folder, "autocut.json"), {"render": {"tracks": [2, 1]}})
+        path = os.path.join(folder, "settings.json")
+        self.assertEqual((2, 1), audio_selection.configured(home=self.tmp.name))
+        state_store.patch(path, {"autocut_tracks": "2,1,2"})
+        self.assertEqual((1, 0), audio_selection.configured(home=self.tmp.name))
+        self.assertEqual((4,), audio_selection.configured([4], home=self.tmp.name))
+        state_store.patch(path, {"autocut_tracks": ""})
+        self.assertIsNone(audio_selection.configured(home=self.tmp.name))
+
     def test_run_signature_changes_when_source_bytes_change(self):
         def signature():
             return autopilot._run_signature(

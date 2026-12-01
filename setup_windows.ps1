@@ -34,13 +34,9 @@ function Test-PythonCommand {
 }
 
 function Find-Python {
-    foreach ($relative in @('.venv\Scripts\python.exe', 'runtime\python\python.exe')) {
-        $candidate = Join-Path $root $relative
-        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
-            if (Test-PythonCommand -Exe $candidate) {
-                return @{ Exe = $candidate; Prefix = @() }
-            }
-        }
+    $candidate = Join-Path $root '.venv\Scripts\python.exe'
+    if ((Test-Path -LiteralPath $candidate -PathType Leaf) -and (Test-PythonCommand -Exe $candidate)) {
+        return @{ Exe = $candidate; Prefix = @() }
     }
     $launcher = Get-Command py -ErrorAction SilentlyContinue
     if ($launcher) {
@@ -77,7 +73,7 @@ function Find-Python {
 }
 
 $requiredFiles = @('installer.py', 'product_info.py', 'requirements.txt',
-                   'constraints-runtime.txt', 'app_main.py', '启动SmartCut.bat',
+                   'constraints-runtime.txt', 'media_tools.py', 'state_store.py', 'app_main.py', '启动SmartCut.bat',
                    'brains\__init__.py', 'conf\decision.json',
                    'conf\coords_matrix.json', 'conf\spec_manifest.json',
                    'conf\editor_model.json')
@@ -89,17 +85,7 @@ foreach ($required in $requiredFiles) {
     }
 }
 
-$packagedExe = Join-Path $root '智能剪辑助手.exe'
-$packagedInternal = Join-Path $root '_internal'
-$packagedReady = (Test-Path -LiteralPath $packagedExe -PathType Leaf) -and
-    (Test-Path -LiteralPath $packagedInternal -PathType Container) -and
-    (@(Get-ChildItem -LiteralPath $packagedInternal -Filter 'python*.dll' -File -ErrorAction SilentlyContinue).Count -gt 0)
-if ($packagedReady) {
-    $python = @{ Exe = $packagedExe; Prefix = @('--run-script') }
-    Write-Host '检测到成品程序，将由 EXE 自举安装；无需本机 Python。' -ForegroundColor Cyan
-} else {
-    $python = Find-Python
-}
+$python = Find-Python
 if (-not $python -and -not $Check) {
     $winget = Get-Command winget -ErrorAction SilentlyContinue
     if ($winget) {
@@ -163,16 +149,8 @@ if ($Check) {
 }
 
 Write-Host '正在配置 SmartCut 智能剪辑助手…' -ForegroundColor Cyan
-if ($packagedReady) {
-    # GUI 子系统 EXE 由 PowerShell 的调用运算符启动时不会可靠设置
-    # $LASTEXITCODE；等待进程并直接读取 ExitCode，避免把成功误报成失败。
-    $process = Start-Process -FilePath $python.Exe -ArgumentList $argsList `
-        -WorkingDirectory $root -Wait -PassThru
-    $installerExitCode = $process.ExitCode
-} else {
-    & $python.Exe @argsList
-    $installerExitCode = $LASTEXITCODE
-}
+& $python.Exe @argsList
+$installerExitCode = $LASTEXITCODE
 if ($installerExitCode -ne 0) {
     if ($Check) {
         Write-Host "体检发现未就绪项，退出码：$installerExitCode；未执行安装或下载。" -ForegroundColor Yellow

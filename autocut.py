@@ -24,6 +24,7 @@ except Exception:
 import argparse
 import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
@@ -1455,33 +1456,6 @@ def judge_transitions(segments, src, data, conf, verbose=True):
 # --------------------------------------------------------------------------
 # 三、渲染
 # --------------------------------------------------------------------------
-_NVENC_CACHE = {}
-
-
-def _has_nvenc(ffmpeg):
-    """真的试编一小段。只看 -encoders 列表是不够的：
-    本机 ffmpeg 9.1 的 nvenc 要求驱动 610.00+，实际装的是 591.86，
-    列表里有、但一编就报错。所以必须实跑一次。"""
-    if ffmpeg in _NVENC_CACHE:
-        return _NVENC_CACHE[ffmpeg]
-    ok = False
-    try:
-        r = subprocess.run(
-            [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-             "-f", "lavfi", "-i", "color=black:s=256x144:d=0.2:r=30",
-             "-c:v", "h264_nvenc", "-f", "null", "-"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            creationflags=_NO_WIN)
-        ok = r.returncode == 0
-        if not ok:
-            msg = (r.stderr or "").strip().splitlines()
-            print("  GPU 编码不可用（%s），改用 libx264" % (msg[-1][:80] if msg else "未知原因"))
-    except Exception:  # noqa: BLE001
-        ok = False
-    _NVENC_CACHE[ffmpeg] = ok
-    return ok
-
-
 def probe_track_levels(src, seconds=12.0):
     """量每条音轨的电平，用来判断哪条是空的、哪条有用。
 
@@ -1837,6 +1811,9 @@ def _piece_cmd(ff, src, piece, out, r, fps, scale, tracks=None, ass_name=None,
              "-filter_complex", graph] + maps + enc + [out]), (d1 + d2 - d)
 
 
+_MAX_SINGLE_TIMELINE_PIECES = 256
+
+
 def _single_decode_eligibility(pieces, free_tracks=None):
     """Return whether one sequential source decode can reproduce ``pieces``.
 
@@ -1851,6 +1828,8 @@ def _single_decode_eligibility(pieces, free_tracks=None):
     """
     if free_tracks:
         return False, "自由音轨使用独立时间钟"
+    if len(pieces or ()) > _MAX_SINGLE_TIMELINE_PIECES:
+        return False, "超过单输入滤镜的片段上限，按原顺序分段导出"
     source_ranges = []
     for piece in pieces or []:
         kind = str(piece[0]) if piece else ""
@@ -1865,8 +1844,11 @@ def _single_decode_eligibility(pieces, free_tracks=None):
                 return False, "%s 不是受支持的时间线片段" % (kind or "未知")
         except (IndexError, TypeError, ValueError):
             return False, "片段时间无效"
-        if any(end <= start for start, end in clean):
-            return False, "存在空片段"
+        if any(not (math.isfinite(start) and math.isfinite(end) and 0 <= start < end)
+               for start, end in clean):
+            return False, "片段范围无效"
+        if source_ranges and clean[0][0] < source_ranges[-1][1]:
+            return False, "片段乱序、重复或重叠，按原顺序分段导出"
         source_ranges.extend(clean)
     if not source_ranges:
         return False, "没有源画面片段"
@@ -1905,28 +1887,33 @@ def _filter_number(value):
     return text if text and text != "-0" else "0"
 
 
+def _time_lookup(items, clock, start, leaf):
+    """Build a binary time lookup; FFmpeg rejects deeply nested linear formulas.
+
+    items must be sorted and non-overlapping. Each leaf handles the gap after
+    its interval. The caller quotes the resulting expression in the graph.
+    """
+    def build(lo, hi):
+        if hi - lo == 1:
+            return leaf(items[lo])
+        mid = (lo + hi) // 2
+        return "if(lt(%s,%s),%s,%s)" % (
+            clock, _filter_number(start(items[mid])), build(lo, mid), build(mid, hi))
+    return build(0, len(items)) if items else "0"
+
+
 def _select_expr(rows):
-    # Commas belong to the expression function, not the filter chain.
-    return "+".join(
-        "gte(t\\,%s)*lt(t\\,%s)" % (
-            _filter_number(row["source_start"]),
-            _filter_number(row["source_end"]))
-        for row in rows)
+    return _time_lookup(rows, "t", lambda r: r["source_start"],
+                        lambda r: "gte(t,%s)*lt(t,%s)" % (
+                            _filter_number(r["source_start"]),
+                            _filter_number(r["source_end"])))
 
 
 def _remap_pts_expr(rows):
     """Piecewise source PTS -> output PTS, preserving chapter-card gaps."""
-    tail = None
-    for row in reversed(rows):
-        mapped = "PTS*TB-%s+%s" % (
-            _filter_number(row["source_start"]),
-            _filter_number(row["output_start"]))
-        if tail is None:
-            tail = mapped
-        else:
-            tail = "if(lt(PTS*TB\\,%s)\\,%s\\,%s)" % (
-                _filter_number(row["source_end"]), mapped, tail)
-    return "(%s)/TB" % (tail or "0")
+    offsets = _time_lookup(rows, "PTS*TB", lambda r: r["source_start"],
+                           lambda r: _filter_number(r["output_start"] - r["source_start"]))
+    return "(PTS*TB+(%s))/TB" % offsets
 
 
 def _single_piece_effects(rows, r, *, audio=False):
@@ -1982,8 +1969,8 @@ def _single_piece_effects(rows, r, *, audio=False):
                         _filter_number(min(output_end, output_start + 0.25))))
     if gain_windows:
         variable = "t" if audio else "T"
-        gain = "1"
-        for start, end, kind in reversed(gain_windows):
+        def gain_at(window):
+            start, end, kind = window
             duration = max(1e-6, end - start)
             if kind == "in":
                 local = "clip((%s-%s)/%s,0,1)" % (
@@ -1991,9 +1978,10 @@ def _single_piece_effects(rows, r, *, audio=False):
             else:
                 local = "clip((%s-%s)/%s,0,1)" % (
                     _filter_number(end), variable, _filter_number(duration))
-            gain = "if(between(%s,%s,%s),%s,%s)" % (
+            return "if(between(%s,%s,%s),%s,1)" % (
                 variable, _filter_number(start), _filter_number(end),
-                local, gain)
+                local)
+        gain = _time_lookup(sorted(gain_windows), variable, lambda w: w[0], gain_at)
         if audio:
             # Unlike afade, a conditional volume returns to gain=1 outside its
             # own window, so one piece's fade cannot mute later pieces.
@@ -2508,7 +2496,8 @@ def _single_branch_timeline_cmd(ff, src, pieces, out, r, fps, scale,
         with open(filter_script_path, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(filter_graph)
             handle.write("\n")
-        command += ["-filter_complex_script", filter_script_path]
+        from media_tools import filter_complex_file_option
+        command += [filter_complex_file_option(ff), filter_script_path]
     else:
         command += ["-filter_complex", filter_graph]
     if progress_path:
@@ -2551,8 +2540,9 @@ def _single_timeline_cmd(ff, src, pieces, out, r, fps, scale, tracks=None,
                       newline="\n") as handle:
                 handle.write(graph)
                 handle.write("\n")
+            from media_tools import filter_complex_file_option
             command[position:position + 2] = [
-                "-filter_complex_script", filter_script_path]
+                filter_complex_file_option(ff), filter_script_path]
         return command, duration
     return _single_branch_timeline_cmd(
         ff, src, pieces, out, r, fps, scale, tracks=tracks,
@@ -3670,11 +3660,11 @@ def render(src, segments, seams, out_path, conf, on_log=print, on_progress=None,
 # --------------------------------------------------------------------------
 # 四、命令行
 # --------------------------------------------------------------------------
-def load_index(path):
+def load_index(path, *, notify=None):
+    import state_store
     if os.path.isdir(path):
         path = os.path.join(path, "index.json")
-    with open(path, encoding="utf-8") as handle:
-        data = json.load(handle)
+    data = state_store.read(path, required=True, notify=notify)
     if "analysis" not in data:
         print("提示：这份索引是老格式（没有 analysis 数据），只能拼接、不能判空段。")
         print("      重新建一次索引就会带上。")

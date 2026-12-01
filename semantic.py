@@ -123,7 +123,8 @@ def main(argv=None):
     p = args.index
     if os.path.isdir(p):
         p = os.path.join(p, "index.json")
-    data = json.load(open(p, encoding="utf-8"))
+    import state_store
+    data, revision = state_store.read(p, required=True, revision=True)
     segs = data.get("segments") or []
     print("逐句台词：%d 条" % len(segs))
     if not segs:
@@ -149,7 +150,7 @@ def main(argv=None):
         print("\n（--dry，没写回）")
         return 0
     data["semantic"] = [{"kind": k, "para_break": pb} for k, pb in res]
-    json.dump(data, open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    state_store.replace(p, data, expected=revision)
     print("\n已写回：%s" % p)
     return 0
 

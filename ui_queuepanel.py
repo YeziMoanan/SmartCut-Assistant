@@ -191,12 +191,12 @@ class QueuePanel(Panel):
         self.btn_start = QPushButton("▶ 开始")
         self.btn_start.setObjectName("primary")
         self.btn_start.setFixedHeight(26)
-        self.btn_pause = QPushButton("⏸ 暂停")
+        self.btn_pause = QPushButton("暂停")
         self.btn_pause.setFixedHeight(26)
         self.btn_clear = QPushButton("清空")
         self.btn_clear.setObjectName("ghost")
         self.btn_clear.setFixedHeight(26)
-        self.btn_expand = QPushButton("⤢ 展开")
+        self.btn_expand = QPushButton("展开")
         self.btn_expand.setObjectName("ghost")
         self.btn_expand.setFixedHeight(26)
         self.btn_expand.setToolTip("打开大窗口：单项设置、四步清单、合并结果")
@@ -301,7 +301,7 @@ class QueuePanel(Panel):
         it = self.items[row]
         try:
             import ui_dialogs
-            dlg = ui_dialogs.AudioDialog(self, it["path"])
+            dlg = ui_dialogs.AudioDialog(self, it["path"], item_tracks=it.get("tracks"), per_item=True)
             if dlg.exec() == 1:      # QDialog.Accepted
                 picks = [k for k, cb in getattr(dlg, "boxes", {}).items() if cb.isChecked()]
                 if picks:
@@ -346,7 +346,7 @@ class QueuePanel(Panel):
             return
         if time.time() - self._last_change > 45:
             self.hint.setText("已 45 秒没有进展：可能在加载语音模型，或卡在下载。"
-                              "建议点「⏸ 暂停」后看日志。")
+                              "建议点「暂停」后看日志。")
 
     def _auto_workflow_toggled(self, checked):
         """关闭全自动时同时清掉合并意图，避免下次误合并素材。"""

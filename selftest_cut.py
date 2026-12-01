@@ -733,119 +733,20 @@ def t_script_selection_does_not_restore_rejected_gap():
 
 
 def t_gui_cut_chain():
-    """界面剪辑链路（把 render/judge 换成桩，不真出片）：必须不崩、段不为空。"""
-    import json
-    import shutil
-    import autocut
-    idx_dir = os.path.join(TMP, "idx_levels")
-    if os.path.isdir(idx_dir):
-        shutil.rmtree(idx_dir, ignore_errors=True)
-    os.makedirs(idx_dir, exist_ok=True)
-    data = _fake_long_index()
-    data["source"] = media()
-    data["name"] = "自测素材"
-    with open(os.path.join(idx_dir, "index.json"), "w", encoding="utf-8") as fh:
-        json.dump(data, fh, ensure_ascii=False)
+    """Desktop worker submits the exact options and propagates the returned file."""
+    from unittest.mock import patch
+    from ui_main import CutWorker
+    worker = CutWorker("source.mp4", mode="general", keep_ratio=0.61, tracks=[1],
+                       model_editor=True)
+    seen = []
+    worker.done.connect(seen.append)
+    with patch("memory_config.load_config", return_value={"enabled": False}), \
+            patch("autopilot.run_one", return_value={"out": "out.mp4"}) as run:
+        worker.run()
+    kw = run.call_args.kwargs
+    return (seen == ["out.mp4"] and kw["keep_ratio"] == 0.61 and kw["tracks"] == [1]
+            and kw["model_editor"], "窗口提交统一剪辑任务，保留比例和音轨")
 
-    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    from PySide6.QtWidgets import QApplication
-    import cards_ui
-    _app = QApplication.instance() or QApplication([])
-
-    calls = {}
-    real_judge = autocut.judge_transitions
-    real_render = autocut.render
-
-    def fake_judge(segments, src, d, conf, verbose=True):
-        calls["judged"] = len(segments)
-        return []
-
-    def fake_render(src, segments, seams, out, conf, **kw):
-        calls["rendered"] = len(segments)
-        calls["total"] = sum(b - a for a, b in segments)
-        with open(out, "wb") as fh:
-            fh.write(b"x" * 2048)
-        return {"out": out, "timeline": [], "pieces": len(segments),
-                "sub_burned": 0, "minutes": calls["total"] / 60}
-
-    autocut.judge_transitions = fake_judge
-    autocut.render = fake_render
-    errs, msgs = [], []
-    # 力度由 conf\settings.json 决定，而这份设置是用户自己的（可能选了中/重）。
-    # 测试要的是"链路不崩"，所以临时把力度锁成轻度，跑完原样还回去。
-    _sp = os.path.join(BASE, "conf", "settings.json")
-    _bak = None
-    try:
-        if os.path.isfile(_sp):
-            _bak = open(_sp, "rb").read()
-        _cfg = {}
-        if _bak:
-            try:
-                _cfg = json.loads(_bak.decode("utf-8"))
-            except ValueError:
-                _cfg = {}
-        _cfg["cut_level"] = "light"
-        os.makedirs(os.path.dirname(_sp), exist_ok=True)
-        with open(_sp, "w", encoding="utf-8") as fh:
-            json.dump(_cfg, fh, ensure_ascii=False, indent=2)
-    except OSError:
-        _bak = None
-    w = None
-    status_cb = lambda m: msgs.append(str(m))
-    error_cb = lambda m: errs.append(str(m))
-    try:
-        w = cards_ui.AutoCutWorker(idx_dir, os.path.join(TMP, "gui_cut.mp4"), 0)
-        w.director_first = False
-        w.mix_tracks = True
-        w.status.connect(status_cb)
-        w.err.connect(error_cb)
-        w.run()
-    finally:
-        if w is not None:
-            try:
-                w.status.disconnect(status_cb)
-                w.err.disconnect(error_cb)
-            except (RuntimeError, TypeError):
-                pass
-            try:
-                from PySide6.QtCore import QCoreApplication, QEvent
-                w.deleteLater()
-                QCoreApplication.sendPostedEvents(w, QEvent.DeferredDelete)
-                _app.processEvents()
-            except Exception:  # noqa: BLE001
-                pass
-        autocut.judge_transitions = real_judge
-        autocut.render = real_render
-        if _bak is not None:
-            try:
-                with open(_sp, "wb") as fh:
-                    fh.write(_bak)
-            except OSError:
-                pass
-        # 这条链路会按生产路径拉起共享本地模型。若留到后续 Qt 界面测试
-        # 才关闭，Windows 在解释器收尾阶段会触发原生 0xc0000409。
-        try:
-            import proofread
-            proofread._shutdown_shared()
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            import gc
-            gc.collect()
-        except Exception:  # noqa: BLE001
-            pass
-
-    if errs:
-        return False, "界面链路报错：%s" % errs[0][:120]
-    if not calls.get("rendered"):
-        return False, "没有走到出片（可能空段/挑选环节就断了）"
-    total_min = calls["total"] / 60.0
-    if not (20.0 <= total_min <= 32.0):
-        return False, ("轻度应保留约 30 分钟说话，实际 %.1f 分钟" % total_min)
-    if not any("空段" in m for m in msgs):
-        return False, "状态里没有空段阶段（说明空段检测被跳过）"
-    return True, ("链路正常：空段→去重→力度→转场→出片，保留 %.1f 分钟"
-                  % total_min)
 
 def t_term_correct():
     """术语纠错：只改用户明确别名，全量词典不能擅自改正文。"""
@@ -1541,7 +1442,7 @@ def t_edit_mode_pipeline():
     import cards_ui
     import edit_modes
     import inspect
-    import ui_main_v2
+    import ui_main
 
     gameplay = edit_modes.apply_to_conf({"select": {}}, "gameplay", clone=True)
     general = edit_modes.apply_to_conf({"select": {}}, "general", clone=True)
@@ -1558,15 +1459,12 @@ def t_edit_mode_pipeline():
             return {"out": "ok.mp4"}
 
         autopilot.run_one = fake_run
-        worker = ui_main_v2.CutWorker("fake.mp4", mode="general")
+        worker = ui_main.CutWorker("fake.mp4", mode="general")
         worker.run()
     finally:
         autopilot.run_one = old
     if seen.get("mode") != "general":
         return False, "前台工作线程没有透传模式：%r" % seen
-    legacy = inspect.getsource(cards_ui.MainWindow._run_autopilot)
-    if "mode=mode" not in legacy:
-        return False, "旧界面自动任务没有透传模式"
     return True, "游戏/通用配置不同，直剪工作线程透传 general"
 
 
@@ -1574,64 +1472,56 @@ def t_edit_mode_pipeline():
 # 6. 界面
 # --------------------------------------------------------------------------
 def t_ui():
+    """设置检查只在独立配置目录读写。"""
+    from pathlib import Path
+    from unittest import mock
+
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication
-    import cards_ui
-    import bgm
+    from ui_main import MainWindow
+    from ui_settings import SettingsDialogV2
+
     app = QApplication.instance() or QApplication([])
-    win = cards_ui.MainWindow()
-    dlg = cards_ui.SettingsDialog()
-
-    sp = cards_ui.SETTINGS_PATH
-    bp = os.path.join(BASE, "conf", "bgm.json")
-    sb = open(sp, "rb").read() if os.path.isfile(sp) else None
-    bb = open(bp, "rb").read() if os.path.isfile(bp) else None
-    try:
-        # 1) 真曲库：配置里的目录存在时，计数必须算出来
-        fol = str(bgm.load_conf().get("folder", "") or "")
-        n_real = dlg.bgmn_lb.text()
-        if os.path.isdir(fol) and bgm.list_tracks(fol):
-            if "首" not in n_real:
-                return False, "曲库计数没算出来：%r" % n_real
-
-        # 2) 换一个目录 → 保存 → conf/bgm.json 里真的改掉
-        newdir = os.path.join(BASE, "conf")
-        dlg.bgmdir_edit.setText(newdir)
-        before = json.loads(sb.decode("utf-8")) if sb else {}
-        dlg._save()
-        after = json.load(open(sp, encoding="utf-8"))
-        lost = [k for k in before if k not in after]
-        if lost:
-            return False, "保存丢了配置项：%s" % lost
-        if "bgm" not in after:
-            return False, "没写入 bgm 开关"
-        got = json.load(open(bp, encoding="utf-8"))
-        if os.path.normcase(got.get("folder", "")) != os.path.normcase(newdir):
-            return False, "曲库目录没写进 bgm.json：%r" % got.get("folder")
-        # 音量控件要能写进 bgm.json（默认 -22，不闪避）
-        dlg.bgmvol.setValue(-25.0)
-        dlg._save()
-        got = json.load(open(bp, encoding="utf-8"))
-        if str(got.get("level_db")) != "-25":
-            return False, "BGM 音量没写进 bgm.json：%r" % got.get("level_db")
-        if str(got.get("duck_db")) != "0":
-            return False, "闪避应该保持 0，实际 %r" % got.get("duck_db")
-        # 音量均衡开关也要能存
-        dlg.bgmeven_chk.setChecked(False)
-        dlg._save()
-        got = json.load(open(bp, encoding="utf-8"))
-        if str(got.get("loudness_norm")) != "0":
-            return False, "音量拉齐开关没写进 bgm.json：%r" % got.get("loudness_norm")
-        n_all = dlg.bgmn_lb.text()
-    finally:
-        if sb:
-            open(sp, "wb").write(sb)
-        if bb:
-            open(bp, "wb").write(bb)
-        win.close()
-        dlg.close()
-    return True, ("主窗口/设置窗口正常；真曲库计数=%s；换目录能存、保存不丢配置"
-                  % (n_real or n_all))
+    with tempfile.TemporaryDirectory() as home, \
+            mock.patch.dict(os.environ, {"SMARTCUT_HOME": home}):
+        conf = Path(home) / "conf"
+        conf.mkdir()
+        settings = conf / "settings.json"
+        music = conf / "bgm.json"
+        settings.write_text(
+            json.dumps({"bgm": "0", "user-key": "keep"}), encoding="utf-8")
+        music.write_text(
+            json.dumps({"duck_db": "0", "folder": "", "level_db": "-22",
+                        "loudness_norm": "1"}), encoding="utf-8")
+        folder = Path(home) / "music"
+        folder.mkdir()
+        (folder / "track.mp3").touch()
+        win = MainWindow(start_services=False)
+        dlg = SettingsDialogV2(win, initial_page=3)
+        try:
+            if dlg._w_bgm.isChecked() or not dlg.bgm_even.isChecked():
+                return False, "未载入已保存的配乐与响度设置"
+            dlg.bgm_folder_edit.setText(str(folder))
+            if dlg.bgm_count_label.text() != "1 首":
+                return False, "曲库计数未更新：" + dlg.bgm_count_label.text()
+            dlg._w_bgm.setChecked(True)
+            dlg.bgm_level.setValue(-25.0)
+            dlg.bgm_even.setChecked(False)
+            dlg.accept()
+            saved = json.loads(settings.read_text(encoding="utf-8"))
+            if saved.get("bgm") != "1" or saved.get("user-key") != "keep":
+                return False, "配乐开关未保存，或其他设置丢失"
+            got = json.loads(music.read_text(encoding="utf-8"))
+            expected = {
+                "folder": str(folder), "level_db": "-25",
+                "loudness_norm": "0", "duck_db": "0"}
+            if any(got.get(key) != value for key, value in expected.items()):
+                return False, "BGM 配置不符：%r" % got
+        finally:
+            dlg.close()
+            win.close()
+            app.processEvents()
+    return True, "主窗口与设置可加载，配乐开关、曲库、响度和原有配置均得到保留"
 
 
 def t_single_instance_guard():
@@ -1754,7 +1644,6 @@ def t_ui_v2_settings_bgm():
     """新版设置必须能编辑并保存独立的 BGM 配置。"""
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication
-    import cards_ui
     import ui_settings
 
     app = QApplication.instance() or QApplication([])
@@ -1774,13 +1663,9 @@ def t_ui_v2_settings_bgm():
                   fh, ensure_ascii=False)
 
     old_home = ui_settings._home
-    old_load = cards_ui.load_settings
-    old_save = cards_ui.save_settings
     dlg = None
     try:
         ui_settings._home = lambda: root
-        cards_ui.load_settings = lambda: {"model": "large-v3-turbo"}
-        cards_ui.save_settings = lambda *_a, **_kw: None
         dlg = ui_settings.SettingsDialogV2(initial_page=3)
         if dlg.nav.currentRow() != 3 or dlg.stack.currentIndex() != 3:
             return False, "快捷入口没有定位到背景音乐页"
@@ -1810,8 +1695,6 @@ def t_ui_v2_settings_bgm():
         if dlg is not None:
             dlg.close()
         ui_settings._home = old_home
-        cards_ui.load_settings = old_load
-        cards_ui.save_settings = old_save
         shutil.rmtree(root, ignore_errors=True)
     return True, "曲库路径/递归计数/音量可编辑保存，其他 BGM 参数保留"
 
@@ -1864,8 +1747,6 @@ def t_queue_start_defaults_to_analysis_and_switches_to_auto():
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication
     import autopilot
-    import cards_ui
-    import ui_main_v2
     import ui_queue
     import ui_queuepanel
 
@@ -1882,8 +1763,6 @@ def t_queue_start_defaults_to_analysis_and_switches_to_auto():
     old_index = ix.index_video
     old_run = autopilot.run_one
     old_runner = ui_queuepanel._PlainRunner
-    old_load = cards_ui.load_settings
-    old_save = cards_ui.save_settings
     panel = None
     dialog = None
     try:
@@ -1922,15 +1801,10 @@ def t_queue_start_defaults_to_analysis_and_switches_to_auto():
              "level_custom": False, "out_dir": "", "tracks": None},
             {"path": custom, "status": "done", "pct": 1.0, "msg": "",
              "out": "", "dur": 1.0, "level": "light",
-             "level_custom": True, "out_dir": "", "tracks": None},
+             "level_custom": True, "keep_ratio_custom": True, "keep_ratio": 0.90,
+             "out_dir": "", "tracks": None},
         ]
-        saved = {}
-        cards_ui.load_settings = lambda: {"cut_level": "light", "custom_key": "keep"}
-        cards_ui.save_settings = lambda cfg: saved.update(cfg)
-        fake_main = type("_FakeMain", (), {"queue_panel": panel})()
-        ui_main_v2.MainWindowV2._sync_main_level(fake_main, "heavy")
-        if saved.get("cut_level") != "heavy" or saved.get("custom_key") != "keep":
-            return False, "主界面切档没有持久化或丢了其他设置：%r" % saved
+        panel.set_main_keep_ratio(0.45)
         if panel.cb_auto_workflow.isChecked():
             return False, "全自动出片没有默认关闭"
         panel.start_all()
@@ -1973,8 +1847,6 @@ def t_queue_start_defaults_to_analysis_and_switches_to_auto():
         ix.index_video = old_index
         autopilot.run_one = old_run
         ui_queuepanel._PlainRunner = old_runner
-        cards_ui.load_settings = old_load
-        cards_ui.save_settings = old_save
         if dialog is not None:
             dialog.close()
         if panel is not None:
@@ -1990,7 +1862,7 @@ def t_ui_v2():
     from PySide6.QtCore import Qt
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
-    import ui_main_v2
+    import ui_main
     import ui_settings
 
     app = QApplication.instance() or QApplication([])
@@ -2031,7 +1903,6 @@ def t_ui_v2():
             json.dump(data, fh, ensure_ascii=False)
 
     import cards_ui
-    import ui_dialogs
 
     opened = []
     render_tracks = {"value": None}
@@ -2045,8 +1916,9 @@ def t_ui_v2():
             return 0
 
     old_preview_dialog = cards_ui.PreviewDialog
-    old_load_render_conf = ui_dialogs.load_render_conf
-    old_home = ui_main_v2._home
+    import audio_selection
+    old_from_settings = audio_selection.from_settings
+    old_home = ui_main._home
     old_settings_dialog = ui_settings.SettingsDialogV2
     opened_settings = []
 
@@ -2061,12 +1933,10 @@ def t_ui_v2():
             return 1
 
     cards_ui.PreviewDialog = FakePreviewDialog
-    ui_dialogs.load_render_conf = lambda: {
-        "render": {"tracks": render_tracks["value"]}
-    }
-    ui_main_v2._home = lambda: root
+    audio_selection.from_settings = lambda settings, home=None: render_tracks["value"]
+    ui_main._home = lambda: root
     ui_settings.SettingsDialogV2 = FakeSettingsDialog
-    win = ui_main_v2.MainWindowV2()
+    win = ui_main.MainWindow()
     try:
         if not hasattr(win, "btn_bgm_settings"):
             return False, "主界面 BGM 面板没有快速设置按钮"
@@ -2153,8 +2023,8 @@ def t_ui_v2():
     finally:
         win.close()
         cards_ui.PreviewDialog = old_preview_dialog
-        ui_dialogs.load_render_conf = old_load_render_conf
-        ui_main_v2._home = old_home
+        audio_selection.from_settings = old_from_settings
+        ui_main._home = old_home
         ui_settings.SettingsDialogV2 = old_settings_dialog
         shutil.rmtree(root, ignore_errors=True)
     return True, "BGM 快速设置可直达并刷新；双击预览遵循音轨选择"
@@ -2255,19 +2125,6 @@ def t_director_builds_script_before_segment_plan():
     analysis_source = inspect.getsource(indexer.index_video)
     if "script_writer" in analysis_source or "director_critic" in analysis_source:
         return False, "分析阶段仍在生成剧情或审片"
-
-    for name, source in (
-            ("旧界面", inspect.getsource(cards_ui.AutoCutWorker.run)),):
-        script_at = source.find("script_writer.build")
-        cut_at = source.find("apply_cut_level")
-        audit_at = source.find("director_critic.review_and_rebuild")
-        transition_at = source.find("judge_transitions")
-        if min(script_at, cut_at, audit_at, transition_at) < 0:
-            return False, "%s缺少完整岗位：%s" % (
-                name, (script_at, cut_at, audit_at, transition_at))
-        if not (script_at < cut_at < audit_at < transition_at):
-            return False, "%s顺序错误：编剧%d 初剪%d 审片%d 转场%d" % (
-                name, script_at, cut_at, audit_at, transition_at)
 
     # 新生产链已经拆成独立岗位处理器，不能再靠 run_one 源码里的文字顺序判断。
     # 直接检查阶段图和每个处理器真正调用的业务函数，防止用注释“骗过”自测。

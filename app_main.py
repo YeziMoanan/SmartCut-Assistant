@@ -1,9 +1,5 @@
 # -*- coding: utf-8 -*-
-"""打包入口：给 PyInstaller 用。
-
-只做三件事：设应用标识、装"子进程静默"补丁、调 cards_ui.main()。
-不在这里写业务逻辑，避免和源码版本分叉。
-"""
+"""SmartCut 的正式入口，分流后台脚本与桌面启动。"""
 import os
 import sys
 
@@ -22,18 +18,16 @@ def _start_pr_bridge_service() -> None:
         with urllib.request.urlopen(request, timeout=0.25) as response:
             if getattr(response, "status", 200) == 200:
                 return
-    except Exception:
-        pass
+    except (OSError, ValueError, KeyError, RuntimeError):
+        pass  # 未启动或会话已过期；下面启动本地桥。
 
     def serve():
         try:
             import sync_server
             sync_server.main()
-        except OSError:
-            # Another SmartCut instance may have won the port race.
-            pass
         except Exception:
-            pass
+            import logging
+            logging.getLogger(__name__).exception("Premiere 桥未启动")
 
     import threading
     threading.Thread(target=serve, name="premiere-bridge", daemon=True).start()
@@ -142,21 +136,27 @@ def main() -> int:
     try:
         import no_console
         no_console.install()
-    except Exception:
-        pass
+    except (ImportError, OSError) as exc:
+        import logging
+        logging.getLogger(__name__).warning("子进程静默模式不可用：%s", exc)
 
     rc = run_script(sys.argv[1:])
     if rc is not None:
         return rc
+    if sys.argv[1:2] == ["--ui-preview"]:
+        if len(sys.argv) != 3:
+            print("用法：app_main.py --ui-preview 截图.png")
+            return 2
+        from desktop_app import preview
+        return preview(os.path.abspath(sys.argv[2]))
     root = _root()
     os.chdir(root)
     os.environ.setdefault("SMARTCUT_HOME", root)
     if root not in sys.path:
         sys.path.insert(0, root)
 
-    _start_pr_bridge_service()
-    import cards_ui
-    return cards_ui.main() or 0
+    from desktop_app import run
+    return run(sys.argv[1:], start_bridge=_start_pr_bridge_service)
 
 
 if __name__ == "__main__":

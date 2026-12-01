@@ -53,9 +53,9 @@
     {
       "type": "library",
       "name": "av",
-      "version": "19.0.2",
-      "bom-ref": "pkg:pypi/av@19.0.2",
-      "purl": "pkg:pypi/av@19.0.2",
+      "version": "16.1.0",
+      "bom-ref": "pkg:pypi/av@16.1.0",
+      "purl": "pkg:pypi/av@16.1.0",
       "licenses": [
         {
           "license": {
@@ -767,9 +767,9 @@
     {
       "type": "library",
       "name": "PyAV and linked FFmpeg libraries",
-      "version": "19.0.2",
-      "bom-ref": "pkg:generic/PyAV and linked FFmpeg libraries@19.0.2",
-      "purl": "pkg:generic/PyAV and linked FFmpeg libraries@19.0.2"
+      "version": "16.1.0",
+      "bom-ref": "pkg:generic/PyAV and linked FFmpeg libraries@16.1.0",
+      "purl": "pkg:generic/PyAV and linked FFmpeg libraries@16.1.0"
     },
     {
       "type": "library",

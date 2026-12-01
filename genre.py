@@ -115,10 +115,6 @@ def pick_teaser(data, scores, want_sec=18.0, min_start=60.0):
     return (best[1], best[2]) if best else None
 
 
-def _sent_spans(data):
-    return [(float(s[0]), float(s[1])) for s in (data.get("segments") or [])]
-
-
 _PROCESS_WORDS = ("先", "然后", "接着", "再", "开始", "需要", "找到", "拿到",
                   "放上", "装上", "安装", "连接", "合成", "制作", "建造", "搭建",
                   "测试", "调整", "升级", "进入", "前往", "解决", "操作", "尝试",

@@ -301,8 +301,9 @@ def export_merged(src: str, cards: list[dict], out_path: str,
         f.write(";\n".join(parts))
 
     os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
+    from media_tools import filter_complex_file_option
     cmd = [ff, "-hide_banner", "-nostats", "-loglevel", "error", "-y",
-           "-i", src, "-filter_complex_script", script,
+           "-i", src, filter_complex_file_option(ff), script,
            "-map", "[vout]", "-map", "[aout]", *_video_opts(crf),
            "-progress", "pipe:1", out_path]
     if on_log:

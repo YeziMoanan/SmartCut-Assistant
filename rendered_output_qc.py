@@ -70,18 +70,13 @@ def _check_cancel(should_cancel):
 
 
 def _ffmpeg_path():
-    try:
-        import index
-        return str(index.find_ffmpeg())
-    except Exception:  # noqa: BLE001
-        return "ffmpeg"
+    from media_tools import resolve_tools
+    return resolve_tools().ffmpeg
 
 
-def _ffprobe_path(ffmpeg=None):
-    ffmpeg = str(ffmpeg or _ffmpeg_path())
-    sibling = os.path.join(os.path.dirname(ffmpeg),
-                           "ffprobe.exe" if os.name == "nt" else "ffprobe")
-    return sibling if os.path.isfile(sibling) else "ffprobe"
+def _ffprobe_path():
+    from media_tools import resolve_tools
+    return resolve_tools().ffprobe
 
 
 def probe_media(path, ffprobe=None):
@@ -575,7 +570,7 @@ def review_rendered_output(path, *, timeline=None, words=None,
                               selected_tracks)
 
     try:
-        probe = probe_media(path, ffprobe=ffprobe or _ffprobe_path(ffmpeg))
+        probe = probe_media(path, ffprobe=ffprobe)
     except Exception as exc:  # noqa: BLE001
         findings.append(_finding(
             "render_probe_failed", "container", "critical",

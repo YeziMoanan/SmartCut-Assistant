@@ -86,18 +86,6 @@ def _expects_json(system, user):
             ("只输出", "输出格式", "delete", "keep", "ranges", "剪辑单")))
 
 
-def _normalized_json_text(text):
-    raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", str(text or "").strip(),
-                 flags=re.I | re.S).strip()
-    try:
-        value = json.loads(raw)
-        if not isinstance(value, dict):
-            return None
-        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-    except (TypeError, ValueError):
-        return None
-
-
 def _parse_url(value):
     try:
         parsed = urllib.parse.urlsplit(str(value or "").strip())

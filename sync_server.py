@@ -29,6 +29,8 @@ import secrets
 import tempfile
 import threading
 import time
+import state_store
+import audio_selection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BASE = os.path.abspath(os.environ.get("SMARTCUT_HOME") or
@@ -45,7 +47,6 @@ PROBE_FILE = os.path.join(BASE, "工作目录", "pr_api_probe.txt")
 LOG_FILE = os.path.join(BASE, "工作目录", "sync_server.log")
 _LAST = {"key": None, "value": None}
 _SMART_EDIT_LOCK = threading.Lock()
-_SETTINGS_LOCK = threading.Lock()
 _TRANSCRIBE_LOCK = threading.Lock()
 _SMART_EDIT_JOB = {
     "status": "idle", "message": "", "logs": [], "progress": {},
@@ -156,20 +157,23 @@ def _normalise_audio_tracks(value):
             raise ValueError("音轨编号必须在 1 到 64 之间")
         if number not in tracks:
             tracks.append(number)
-    tracks.sort()
     return ",".join(str(number) for number in tracks)
 
 
 def load_pr_audio_settings():
     """Load the audio choice shared by SmartCut and the Premiere panel."""
     path = os.path.join(BASE, "conf", "settings.json")
+    notices = []
+    settings = _panel_audio_values(state_store.read(path, notify=notices.append))
+    if notices:
+        settings["storage_notice"] = " ".join(notices)
+    return settings
+
+
+def _panel_audio_values(data):
     try:
-        with open(path, encoding="utf-8") as handle:
-            data = json.load(handle) or {}
-    except (OSError, ValueError, TypeError):
-        data = {}
-    try:
-        tracks = _normalise_audio_tracks(data.get("autocut_tracks") or "")
+        selected = audio_selection.from_settings(data, home=BASE)
+        tracks = ",".join(str(t + 1) for t in selected or ())
     except ValueError:
         tracks = ""
     output_mode = str(data.get("pr_output_audio_mode") or "all").lower()
@@ -201,12 +205,11 @@ def save_pr_audio_settings(payload):
         raise ValueError("只保留所选轨时，至少填写一条音轨")
 
     path = os.path.join(BASE, "conf", "settings.json")
-    with _SETTINGS_LOCK:
-        try:
-            with open(path, encoding="utf-8") as handle:
-                data = json.load(handle) or {}
-        except (OSError, ValueError, TypeError):
-            data = {}
+    baseline = payload.get("baseline")
+    if baseline is not None and not isinstance(baseline, dict):
+        raise ValueError("面板设置快照无效，请重新读取")
+
+    def apply(data):
         import cut_strength
         if payload.get("keep_ratio") is not None:
             try:
@@ -218,30 +221,37 @@ def save_pr_audio_settings(payload):
             if not 0.15 <= requested <= 1.0:
                 raise ValueError("剪辑保留比例必须是 15% 到 100%")
             keep_ratio = cut_strength.normalize_ratio(requested)
-        else:
-            legacy_level = str(payload.get("cut_level") or
-                               data.get("cut_level") or "medium").lower()
+        elif payload.get("cut_level") is not None:
+            legacy_level = str(payload["cut_level"]).lower()
             keep_ratio = cut_strength.normalize_ratio(
                 cut_strength.LEGACY_KEEP_RATIO.get(legacy_level),
                 fallback=cut_strength.ratio_from_settings(data))
-        cut_level = cut_strength.level_for_ratio(keep_ratio)
-        data["autocut_tracks"] = tracks
-        data["pr_output_audio_mode"] = output_mode
-        data["cut_level"] = cut_level
-        data["keep_ratio"] = keep_ratio
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        temp = path + ".tmp.%d.%d" % (os.getpid(), threading.get_ident())
-        try:
-            with open(temp, "w", encoding="utf-8") as handle:
-                json.dump(data, handle, ensure_ascii=False, indent=2)
-                handle.write("\n")
-            os.replace(temp, path)
-        finally:
-            try:
-                os.remove(temp)
-            except FileNotFoundError:
-                pass
-    return load_pr_audio_settings()
+        else:
+            keep_ratio = cut_strength.ratio_from_settings(data)
+        current = _panel_audio_values(data)
+        wanted = {"tracks": tracks, "output_mode": output_mode, "keep_ratio": keep_ratio}
+        if baseline is not None:
+            # Unedited controls follow the current value. An edit which also
+            # changed on the desktop needs a fresh read, not last-writer-wins.
+            for key, value in wanted.items():
+                if key not in baseline:
+                    raise ValueError("面板设置快照不完整，请重新读取")
+                if value == baseline[key]:
+                    wanted[key] = current[key]
+                elif current[key] not in (baseline[key], value):
+                    raise state_store.StateConflict("设置已在桌面更改，请重新读取后再保存")
+        if wanted["output_mode"] == "selected" and not wanted["tracks"]:
+            raise ValueError("只保留所选轨时，至少填写一条音轨")
+        return {**data, "autocut_tracks": wanted["tracks"],
+                "pr_output_audio_mode": wanted["output_mode"],
+                "cut_level": cut_strength.level_for_ratio(wanted["keep_ratio"]),
+                "keep_ratio": wanted["keep_ratio"]}
+
+    notices = []
+    saved = _panel_audio_values(state_store.update(path, apply, notify=notices.append))
+    if notices:
+        saved["storage_notice"] = " ".join(notices)
+    return saved
 
 
 def _safe_project_stem(value):
@@ -398,9 +408,9 @@ def send_keys(spec, activate_timeline=True):
 def _read_index(index_dir):
     path = os.path.join(index_dir, "index.json")
     try:
-        with open(path, encoding="utf-8") as handle:
-            return json.load(handle)
-    except (OSError, ValueError):
+        return state_store.read(path, required=True, notify=_log)
+    except (OSError, ValueError) as exc:
+        _log("读取素材索引失败：%s" % exc)
         return None
 
 
@@ -448,11 +458,13 @@ def find_latest():
     source = str(data.get("source") or "")
     if not source or not os.path.isfile(source):
         return None
+    analysis = audio_selection.normalized(data.get("audio_stream_used")) or (0,)
     return {
         "source": source,
         "name": os.path.basename(source),
         "duration": round(float(data.get("duration") or 0.0), 3),
-        "track": int(data.get("audio_stream_used") or 0),
+        "track": analysis[0],  # compatibility with older panels
+        "analysis_tracks": list(analysis),
         "spans": [[round(float(a), 3), round(float(b), 3)] for a, b in spans],
         "count": len(spans),
         "plan": os.path.basename(path),
@@ -543,12 +555,12 @@ def find_index(source):
     for name in os.listdir(WORK):
         index_dir = os.path.join(WORK, name)
         path = os.path.join(index_dir, "index.json")
-        if not os.path.isfile(path):
-            continue
         try:
-            with open(path, encoding="utf-8") as handle:
-                data = json.load(handle)
-        except (OSError, ValueError):
+            data = state_store.read(path, required=True, notify=_log)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError) as exc:
+            _log("跳过无法读取的素材索引：%s" % exc)
             continue
         found = os.path.normcase(os.path.abspath(str(data.get("source") or "")))
         if found and found == target:
@@ -588,20 +600,6 @@ def _energy_word(db):
 SUB_DIR = os.path.join(BASE, "工作目录", "序列字幕")
 
 
-def _asr_wav(src, out_wav, start, end, track=0):
-    """从素材里截一段音频出来（时间轴片段 = 素材 in~out）。"""
-    ffmpeg = os.path.join(BASE, "bin", "ffmpeg.exe")
-    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y"]
-    if start:
-        cmd += ["-ss", "%.3f" % start]
-    if end > start:
-        cmd += ["-t", "%.3f" % (end - start)]
-    cmd += ["-i", src, "-map", "0:a:%d" % track, "-vn", "-ac", "1",
-            "-ar", "16000", "-c:a", "pcm_s16le", out_wav]
-    import subprocess
-    subprocess.run(cmd, check=True)
-
-
 def _sequence_duration(sequence):
     """Return the real PR timeline length, including silent gaps."""
     values = []
@@ -636,7 +634,7 @@ def _selected_transcription_tracks(sequence, settings=None):
         if missing:
             raise ValueError("所选音轨不在当前序列：%s" %
                              ", ".join("A%d" % track for track in missing))
-        return sorted(set(configured))
+        return list(dict.fromkeys(configured))
 
     muted = {
         int(row.get("track") or 0): row.get("muted")
@@ -986,203 +984,6 @@ def transcribe_sequence(log=print, requested_tracks=None):
         _TRANSCRIBE_LOCK.release()
 
 
-POLISH_SYS = """你在整理字幕分段。下面是一段视频的语音转写，每行格式：
-  序号: 起始秒~结束秒 文本
-
-这些句子是按停顿切的，切得很碎（半句、几个字就成一条）。请把它们合并成
-读起来通顺的完整句子，但必须遵守字幕的硬性限制。
-
-硬性规则（必须遵守）：
-· 每条字幕不超过 20 个字（含标点）——这是字幕，长一句话必须继续拆开；
-· 一组最多合并 3 条；
-· 只合并，不改写文字（可以删掉"呃/那个/就是"这类口头禅重复）；
-· 合并后的时间由程序取"组首起点 ~ 组尾终点"，不用你算；
-· 不要跨话题硬合。
-
-输出 JSON（不要多余文字）：
-{"groups": [[1,2,3], [4], [5,6], ...], "reason": "一句话说明"}
-每组是一个数组，数组里是上面那些句子的序号（从 1 开始）。
-每条句子必须且只能出现在一个组里，按顺序不遗漏。"""
-
-
-def _split_long_text(text, limit=20):
-    """把超过 limit 字的字幕切开（时间按字数比例分）。
-
-    转写文本常常没有标点，所以除了按标点切，超过 limit+8 字也硬切一刀。
-    """
-    text = (text or "").strip()
-    if len(text) <= limit:
-        return [text]
-    pieces = []
-    buffer = ""
-    for ch in text:
-        buffer += ch
-        if len(buffer) >= limit and ch in "，。！？、；：,.!?;:":
-            pieces.append(buffer)
-            buffer = ""
-        elif len(buffer) >= limit + 8:
-            pieces.append(buffer)
-            buffer = ""
-    if buffer:
-        pieces.append(buffer)
-    return [p for p in pieces if p]
-
-
-def polish_subtitles(rows, base_dir, log=print):
-    """让模型把碎句合并成通顺句子；失败就返回原样。"""
-    if len(rows) < 2:
-        return rows
-    lines = []
-    for i, row in enumerate(rows, 1):
-        lines.append("%d: %.2f~%.2f %s" % (i, row["a"], row["b"], row["text"]))
-    try:
-        from ui.llm_bridge import LLM
-        llm = LLM(base_dir=base_dir, task="analyst")
-        llm.start()
-        log("  让模型整理 %d 条碎句…" % len(rows))
-        answer = llm.chat(POLISH_SYS, "\n".join(lines), max_tokens=1500)
-        llm.stop()
-    except Exception as exc:  # noqa: BLE001
-        from llm_gateway import propagate_api_error
-        propagate_api_error(exc)
-        log("  模型整理失败（保留原样）：%s" % exc)
-        return rows
-
-    plan = None
-    try:
-        start = answer.find("{")
-        end = answer.rfind("}")
-        if start >= 0 and end > start:
-            plan = json.loads(answer[start:end + 1])
-    except (ValueError, TypeError):
-        plan = None
-    if not plan or not plan.get("groups"):
-        return rows
-
-    merged = []
-    used = set()
-    for group in plan["groups"]:
-        if not isinstance(group, list):
-            continue
-        idxs = []
-        for item in group:
-            try:
-                k = int(item) - 1
-            except (TypeError, ValueError):
-                continue
-            if 0 <= k < len(rows) and k not in used:
-                idxs.append(k)
-        if not idxs:
-            continue
-        idxs.sort()
-        for k in idxs:
-            used.add(k)
-        start = rows[idxs[0]]["a"]
-        end = rows[idxs[-1]]["b"]
-        text = "".join(rows[k]["text"] for k in idxs)
-        # 程序兜底：模型给出超长句时按标点再切，时间按字数比例分
-        pieces = _split_long_text(text, 20)
-        if len(pieces) <= 1:
-            merged.append({"a": start, "b": end, "text": text})
-            continue
-        total_chars = sum(len(p) for p in pieces) or 1
-        cursor = start
-        span = max(end - start, 0.5)
-        for piece in pieces:
-            piece_end = cursor + span * (len(piece) / total_chars)
-            merged.append({"a": round(cursor, 2), "b": round(piece_end, 2),
-                           "text": piece})
-            cursor = piece_end
-    if not merged:
-        return rows
-    log("  整理后 %d 条（原 %d 条）" % (len(merged), len(rows)))
-    return merged
-
-
-def _align_to_voice(rows, audio, sr=16000, thresh_db=-45.0, pad=0.4,
-                    log=print):
-    """把每条字幕的边界对齐到音频里真正有声的位置。
-
-    转写的时间常和实际波形差一点（开头早、结尾拖）。这里用 10ms 能量包络：
-      · 起点 = 该句附近第一个超过阈值的帧；
-      · 终点 = 该句附近最后一个超过阈值的帧。
-    这样在 PR 里看，字幕两头正好贴着波形，不盖静音。
-    """
-    import numpy as np
-
-    if not rows or len(audio) < sr:
-        return rows
-    hop = sr // 100  # 10ms
-    frames = len(audio) // hop
-    if frames <= 0:
-        return rows
-    block = audio[:frames * hop].reshape(frames, hop)
-    rms = np.sqrt(np.mean(block ** 2, axis=1))
-    db = 20.0 * np.log10(np.maximum(rms, 1e-6))
-    voiced = db > thresh_db
-
-    changed = 0
-    for row in rows:
-        # 原边界附近 ±pad 秒内找有声帧
-        lo = max(0, int((row["a"] - pad) * 100))
-        hi = min(frames, int((row["b"] + pad) * 100))
-        if hi <= lo:
-            continue
-        # 往前找第一个有声
-        start = None
-        for k in range(lo, min(hi, int(row["a"] * 100) + 20)):
-            if voiced[k]:
-                start = k
-                break
-        if start is None:
-            for k in range(int(row["a"] * 100), hi):
-                if voiced[k]:
-                    start = k
-                    break
-        # 往后找最后一个有声
-        end = None
-        for k in range(hi - 1, max(lo, int(row["b"] * 100) - 20), -1):
-            if voiced[k]:
-                end = k
-                break
-        if end is None:
-            for k in range(min(hi, int(row["b"] * 100)), lo - 1, -1):
-                if voiced[k]:
-                    end = k
-                    break
-        if start is not None and end is not None and end >= start:
-            new_a = round(start / 100.0, 2)
-            new_b = round((end + 1) / 100.0, 2)
-            if abs(new_a - row["a"]) > 0.01 or abs(new_b - row["b"]) > 0.01:
-                changed += 1
-            row["a"] = new_a
-            row["b"] = new_b
-    if changed:
-        log("  按波形校准了 %d 条字幕边界" % changed)
-    # 防重叠：校准会往两边扩，导致相邻字幕叠在一起
-    for i in range(len(rows) - 1):
-        if rows[i]["b"] > rows[i + 1]["a"]:
-            rows[i]["b"] = rows[i + 1]["a"]
-    for row in rows:
-        if row["b"] <= row["a"]:
-            row["b"] = round(row["a"] + 0.3, 2)
-    return rows
-
-
-CALIBRATE_SYS = """你在校对字幕文字。下面每行格式：
-  序号 | 起~止 | 文字
-
-这些文字是语音转写出来的（有错别字、重复、断句问题），请逐行校对：
-· 修正同音错别字、专有名词（比如游戏里的方块名、机器名）；
-· 去掉明显的口头禅重复（"呃/那个/就是/然后"连续出现时留一个）；
-· 如果一行里明显是两句话被连在一起，用逗号断开（不要拆成两行）；
-· 不要改行数、不要改起止时间、不要合并或拆分行。
-
-输出 JSON（不要多余文字）：
-{"fixed": ["第1行修正后", "第2行修正后", ...]}
-数量必须和输入完全一致（就是每行一条）。"""
-
-
 def calibrate_subtitles(rows, base_dir, log=print):
     """Use the shared context-aware gate; never accept deletion or rewriting."""
     import subtitle_quality
@@ -1236,128 +1037,6 @@ def _voice_segments(audio, sr=16000, thresh_db=-42.0, min_gap=0.35,
         else:
             i += 1
     return segs
-
-
-def _dedup_loops(text):
-    """去掉 whisper 的循环重复（同一段连着吐两次）。
-
-    whisper 偶尔会在长段里循环输出，比如"注入器的话就123456789…"连着来两遍。
-    这里检测「整段对半重复」和「连续 12 字重复」，删掉后半。
-    """
-    text = str(text or "")
-    n = len(text)
-    if n < 16:
-        return text
-    half = n // 2
-    if text[:half] == text[half:half * 2]:
-        return text[:half]
-    for size in range(n // 2, 7, -1):
-        for start in range(0, n - 2 * size + 1):
-            chunk = text[start:start + size]
-            if text[start + size:start + 2 * size] == chunk:
-                return text[:start + size] + text[start + 2 * size:]
-    return text
-
-
-def _split_long_rows(rows, max_chars=24, max_sec=6.0):
-    """把过长的字幕切开（一字幕一行，超过 max_chars 字或 max_sec 秒就拆）。
-
-    时间是按字数比例分配的（不改变整段起止）。
-    """
-    out = []
-    for row in rows:
-        text = str(row.get("text") or "")
-        span = row["b"] - row["a"]
-        if len(text) <= max_chars and span <= max_sec:
-            out.append(row)
-            continue
-        # 优先按标点切（不切断词），没标点才按字数硬切
-        pieces = []
-        buf = ""
-        for ch in text:
-            buf += ch
-            if len(buf) >= max_chars and ch in "，。！？、；：,.!?;: ":
-                pieces.append(buf)
-                buf = ""
-            elif len(buf) >= max_chars * 2:
-                pieces.append(buf)
-                buf = ""
-        if buf:
-            pieces.append(buf)
-        # 再按时间上限切（字数太少的孤片不要）
-        total_chars = sum(len(p) for p in pieces) or 1
-        cursor = row["a"]
-        for piece in pieces:
-            piece_span = span * (len(piece) / total_chars)
-            out.append({"a": round(cursor, 2),
-                        "b": round(cursor + piece_span, 2),
-                        "text": piece})
-            cursor += piece_span
-    return out
-
-
-def _rows_from_voice(voice_segs, asr_rows):
-    """把说话区间和转写文字对上：每段说话 = 一条字幕。
-
-    每个转写句只分配给「重叠最多」的说话段，避免同一句被两段各拼一遍。
-    """
-    buckets = [[] for _ in voice_segs]
-    for asr in asr_rows:
-        best = -1
-        best_overlap = 0.0
-        for idx, (start, end) in enumerate(voice_segs):
-            overlap = min(end, asr["b"]) - max(start, asr["a"])
-            if overlap > best_overlap:
-                best_overlap = overlap
-                best = idx
-        if best >= 0 and best_overlap > 0.05:
-            buckets[best].append(asr["text"])
-    rows = []
-    for idx, (start, end) in enumerate(voice_segs):
-        if buckets[idx]:
-            rows.append({"a": start, "b": end,
-                         "text": "".join(buckets[idx])})
-    return rows
-
-
-def _merge_subtitles(rows, gap=0.3, min_chars=0.12, total=0.0):
-    """合并「同一句话里的小停顿」，但保留说话停的空隙。
-
-    whisper 的句子首尾相接（间隔≈0），但两句之间可能有几句的换气停顿：
-      · 间隔 ≤ gap（0.3 秒）= 同一句话里的停顿 → 合并成一条；
-      · 间隔 > gap = 说话停了 → 保留空隙（字幕该消失）。
-
-    另外补显示时长：每条至少 max(1.2, 字数×min_chars) 秒，
-    但不能越过下一条起点（否则说话停的地方又会被字幕盖住）。
-    """
-    if not rows:
-        return rows
-
-    merged = []
-    i = 0
-    while i < len(rows):
-        row = dict(rows[i])
-        while (i + 1 < len(rows)
-               and (rows[i + 1]["a"] - row["b"]) <= gap):
-            i += 1
-            row["b"] = rows[i]["b"]
-            row["text"] = row["text"] + rows[i]["text"]
-        merged.append(row)
-        i += 1
-
-    limit = total if total > 0 else (merged[-1]["b"] if merged else 0)
-    for idx, row in enumerate(merged):
-        want = max(1.2, len(row["text"]) * min_chars)
-        want = min(want, 8.0)
-        ceiling = merged[idx + 1]["a"] if idx + 1 < len(merged) else limit
-        if row["b"] - row["a"] < want:
-            target = row["a"] + want
-            if ceiling > row["a"]:
-                target = min(target, ceiling)
-            row["b"] = target
-        if row["b"] <= row["a"]:
-            row["b"] = round(row["a"] + 0.3, 2)
-    return merged
 
 
 def _srt_time(seconds):
@@ -1798,6 +1477,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 payload = json.loads(raw)
                 saved = save_pr_audio_settings(payload)
+            except state_store.StateConflict as exc:
+                return self._send({"ok": False, "error": str(exc)}, 409)
             except (ValueError, TypeError, OSError) as exc:
                 return self._send({"ok": False, "error": str(exc)}, 400)
             _log("EDIT_SETTINGS keep=%.0f%% strategy=%s tracks=%s output=%s" %

@@ -2,7 +2,8 @@
 PySide6>=6.7,<7
 numpy>=1.26,<3
 opencv-python-headless>=4.10,<6
-av>=12,<20
+# faster-whisper 1.2.1 calls av.open(metadata_errors="ignore").
+av==16.1.0
 faster-whisper>=1.1,<2
 ctranslate2>=4.5,<5
 tokenizers>=0.20,<1

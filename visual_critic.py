@@ -33,11 +33,8 @@ def _no_window():
 
 
 def _ffmpeg():
-    try:
-        import index as index_module
-        return str(index_module.find_ffmpeg())
-    except Exception:  # noqa: BLE001
-        return "ffmpeg"
+    from media_tools import resolve_tools
+    return resolve_tools().ffmpeg
 
 
 def _duration(data):

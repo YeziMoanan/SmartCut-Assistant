@@ -85,41 +85,38 @@ class AiApiSettingsUiTests(unittest.TestCase):
             finally:
                 self._dispose(dialog)
 
-    def test_legacy_settings_dialog_uses_same_fields_and_presets(self):
+    def test_compatibility_name_opens_the_same_settings_dialog(self):
         import cards_ui
+        import ui_settings
 
-        captured = {}
-
-        def save(value):
-            captured.update(value)
-            return True
-
-        with mock.patch.object(cards_ui, "load_settings",
-                               return_value=dict(cards_ui.DEFAULT_SETTINGS)), \
-                mock.patch.object(cards_ui, "save_settings", side_effect=save):
+        self.assertIs(cards_ui.SettingsDialog, ui_settings.SettingsDialogV2)
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch.dict(os.environ, {"SMARTCUT_HOME": home}):
             dialog = cards_ui.SettingsDialog()
             try:
-                self.assertEqual("local", dialog.llm_provider.currentData())
-                self.assertEqual(QLineEdit.Password, dialog.llm_api_key.echoMode())
-                dialog.llm_provider.setCurrentIndex(
-                    dialog.llm_provider.findData("gemini"))
+                provider = dialog._w_llm_provider
+                self.assertEqual("local", provider.currentData())
+                self.assertEqual(QLineEdit.Password, dialog._w_llm_api_key.echoMode())
+                provider.setCurrentIndex(provider.findData("gemini"))
                 self.assertEqual(
                     "https://generativelanguage.googleapis.com/v1beta/openai",
-                    dialog.llm_api_base_url.text())
-                dialog.llm_api_key.setText("hidden-key")
-                dialog.llm_api_model.setText("gemini-2.5-flash")
-                dialog.llm_api_timeout.setValue(95)
-                dialog._save()
-                self.assertEqual("gemini", captured["llm_provider"])
-                self.assertEqual("hidden-key", captured["llm_api_key"])
-                self.assertEqual("gemini-2.5-flash",
-                                 captured["llm_api_model"])
-                self.assertEqual(95, captured["llm_api_timeout"])
+                    dialog._w_llm_api_base_url.text())
+                dialog._w_llm_api_key.setText("hidden-key")
+                dialog._w_llm_api_model.setText("gemini-2.5-flash")
+                dialog._w_llm_api_timeout.setValue(95)
+                dialog.accept()
+                with open(os.path.join(home, "conf", "settings.json"),
+                          encoding="utf-8") as handle:
+                    saved = json.load(handle)
+                self.assertEqual("gemini", saved["llm_provider"])
+                self.assertEqual("hidden-key", saved["llm_api_key"])
+                self.assertEqual("gemini-2.5-flash", saved["llm_api_model"])
+                self.assertEqual(95, saved["llm_api_timeout"])
             finally:
                 self._dispose(dialog)
 
     def test_main_window_status_is_redacted(self):
-        import ui_main_v2
+        import ui_main
 
         secret = "status-bar-secret"
         with tempfile.TemporaryDirectory() as home:
@@ -134,7 +131,7 @@ class AiApiSettingsUiTests(unittest.TestCase):
                     "llm_api_timeout": 120,
                 }, handle)
             with mock.patch.dict(os.environ, {"SMARTCUT_HOME": home}, clear=False):
-                window = ui_main_v2.MainWindowV2()
+                window = ui_main.MainWindow()
                 try:
                     self.assertIn("DeepSeek", window.lbl_env.text())
                     self.assertIn("deepseek-chat", window.lbl_env.text())

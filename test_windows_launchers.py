@@ -48,11 +48,12 @@ class WindowsLauncherTests(unittest.TestCase):
                     self.assertTrue(prefix.isascii())
 
     def test_release_normalizer_removes_bom_and_writes_crlf(self):
-        with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / "入口.bat"
-            path.write_bytes(b"\xef\xbb\xbf@echo off\nrem test\n")
-            make_release.normalize_windows_batch(path)
-            self.assertEqual(b"@echo off\r\nrem test\r\n", path.read_bytes())
+        raw = b"\xef\xbb\xbf@echo off\nrem one\rrem two\r\n"
+        expected = b"@echo off\r\nrem one\r\nrem two\r\n"
+        for name in ("入口.bat", "入口.cmd"):
+            with self.subTest(name=name):
+                self.assertEqual(expected, make_release.canonical_bytes(name, raw))
+                self.assertEqual(expected, make_release.canonical_bytes(name, expected))
 
     @unittest.skipUnless(os.name == "nt", "Windows CMD test")
     def test_main_launcher_runs_from_chinese_path(self):

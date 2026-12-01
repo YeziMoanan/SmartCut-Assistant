@@ -60,11 +60,11 @@
     },
     {
       "name": "PyAV and linked FFmpeg libraries",
-      "version": "19.0.2",
+      "version": "16.1.0",
       "type": "native-runtime",
       "complete": false,
       "reason": "PyAV 自身 BSD 文本已收集，但 wheel 链接的 FFmpeg 构建选项、对应许可证和源码提供方式尚未核对。",
-      "source": "installed av 19.0.2 wheel",
+      "source": "PyPI: av-16.1.0-cp312-cp312-win_amd64.whl (SHA256 f49243b1d27c91cd8c66fdba90a674e344eb8eb917264f36117bf2b6879118fd)",
       "license_files": [
         "LICENSES/python/av/LICENSE.txt"
       ],
