@@ -26,7 +26,6 @@ except Exception:
 import argparse
 import copy
 import hashlib
-import io
 import json
 import os
 import re
@@ -693,71 +692,9 @@ def peak_score(db: np.ndarray, a: float, b: float, hop: float) -> float:
 # --------------------------------------------------------------------------
 # 2. 画面：抽样帧、算变化、生成缩略图
 # --------------------------------------------------------------------------
-def _sample_motion_seek(path: str, step: float, small_w: int,
-                        max_points: int = 1200):
-    """按时间点 seek 抽帧（大文件用）：只读需要的那几帧，不整条解码。
-
-    为什么：原做法用 -skip_frame nokey 把整条视频过一遍，27 GB 的录播
-    光读盘就要 8 分钟（机械盘），比语音识别还慢。但画面变化只是粗特征，
-    每句取平均，不需要 1 秒 1 帧的密度。改成均匀取 N 个时间点各抽 1 帧，
-    读盘量从几十 GB 降到几百 MB。
-    """
-    import shutil as _shutil
-    ff = find_ffmpeg()
-    try:
-        dur = float(probe_streams(path).get("duration") or 0)
-    except Exception:  # noqa: BLE001
-        dur = 0.0
-    if dur <= 0:
-        return [], []
-    n = int(min(max_points, max(8, dur / max(0.5, step) + 1)))
-    step2 = dur / max(1, n - 1)
-    tmpdir = tempfile.mkdtemp(prefix="mseek_", dir=temp_root())
-    import numpy as _np
-
-    def one(i):
-        t = round(i * step2, 3)
-        out = os.path.join(tmpdir, "%05d.jpg" % i)
-        r = _run([ff, "-hide_banner", "-loglevel", "error", "-y",
-                  "-ss", "%.3f" % t, "-i", path, "-frames:v", "1",
-                  "-vf", "scale=%d:-2" % small_w, "-q:v", "5", out])
-        if r.returncode != 0 or not os.path.isfile(out):
-            return t, None
-        img = None
-        try:
-            buf = _np.fromfile(out, dtype=_np.uint8)
-            import cv2
-            img = cv2.imdecode(buf, cv2.IMREAD_GRAYSCALE) if buf.size else None
-        except Exception:  # noqa: BLE001
-            img = None
-        try:
-            os.remove(out)
-        except OSError:
-            pass
-        return t, img
-
-    from concurrent.futures import ThreadPoolExecutor
-    try:
-        with ThreadPoolExecutor(max_workers=6) as ex:
-            got = list(ex.map(one, range(n)))
-    finally:
-        _shutil.rmtree(tmpdir, ignore_errors=True)
-    times, grays = [], []
-    for t, img in got:
-        if img is not None:
-            times.append(t)
-            grays.append(img)
-    return times, _diff_sequence(grays)
-
-
 def sample_motion(path: str, step: float = 1.0, small_w: int = 96,
                   frame_cache=None, return_cache_audit: bool = False):
-    """
-    按固定间隔抽帧，只算相邻帧的画面差异（0~1），**不把画面留在内存里**。
-
-    短素材走"整条解码关键帧"（准）；长素材（≥20 分钟）自动改走 seek 抽帧，
-    否则 27 GB 的录播光抽帧就要 8 分钟。两条路结果都是 (时间点, 差异) 序列。
-    """
+    """复用低分辨率画面缓存计算相邻帧差异；缓存不可用时顺序解码。"""
     # Premiere-style ingest: the neutral analysis owns the one sequential
     # source-picture decode. Motion, card thumbnails, editor context and later
     # visual review all read this persistent low-resolution proxy afterwards.
@@ -783,14 +720,6 @@ def sample_motion(path: str, step: float = 1.0, small_w: int = 96,
         cache_audit = {"reused": False, "precision": "legacy_motion_fallback",
                        "error": "%s: %s" % (type(exc).__name__, str(exc)[:160])}
 
-    dur = 0.0
-    try:
-        dur = float(probe_streams(path).get("duration") or 0)
-    except Exception:  # noqa: BLE001
-        dur = 0.0
-    # 试过"按时间点 seek 抽帧"来省读盘：实测更慢（1200 次进程启动 137 秒），
-    # 而且帧间隔变大后 diff 的含义都变了（和整条解码的曲线相关只有 0.04）。
-    # 放弃。真正的提速在 index_video：抽帧和语音识别并行跑。
     times, diffs = _sample_motion_ffmpeg(path, step, small_w)
     if not times:
         times, diffs = _sample_motion_cv2(path, step, small_w)

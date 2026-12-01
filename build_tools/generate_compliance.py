@@ -163,22 +163,11 @@ def load_manual_components(root: Path, licences: Path, missing: list[dict]):
     return components
 
 
-def _verified_overrides():
-    missing = []
-    return load_python_overrides(ROOT, LICENSES, missing)
-
-
-def _manual_components():
-    missing = []
-    components = load_manual_components(ROOT, LICENSES, missing)
-    return components, missing
-
-
 def generate() -> bool:
     LICENSES.mkdir(exist_ok=True)
-    overrides = _verified_overrides()
     components = []
     missing = []
+    overrides = load_python_overrides(ROOT, LICENSES, missing)
     lock_lines = [
         "# Generated from the active build environment.",
         "# Exact installed versions; metadata hashes are provenance only.",
@@ -193,7 +182,7 @@ def generate() -> bool:
         metadata_hash = _sha256_bytes(metadata_text.encode("utf-8"))
         files = _installed_licences(distribution, name)
         if not files:
-            files = list(overrides.get((name.lower(), version), ()))
+            files = list(overrides.get((_canonical_package_name(name), version), ()))
         row = {
             "name": name,
             "version": version,
@@ -210,9 +199,7 @@ def generate() -> bool:
             missing.append({"name": name, "version": version,
                             "reason": "installed distribution has no verified licence text"})
 
-    manual, manual_missing = _manual_components()
-    components.extend(manual)
-    missing.extend(manual_missing)
+    components.extend(load_manual_components(ROOT, LICENSES, missing))
     generated_at = datetime.now(timezone.utc).isoformat()
     manifest = {
         "schema": 1,

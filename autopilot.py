@@ -29,7 +29,6 @@ import hashlib
 import json
 import math
 import os
-import subprocess
 import sys
 import time
 import uuid
@@ -2894,75 +2893,6 @@ class _WorkflowRun(EditorialStages, DeliveryStages):
         return workflow_engine.StageResult(
             self.artifact("transition"), previous,
             {"artifact_type": "transition_plan", "counts": kinds})
-
-    def auto_fix_seams(self, spans, data):
-        """复审能发现的切点问题，这里先自己换位置（发现→修→复检，别等出片后返工）。
-
-        判据与交付复审**同一个 slack**（coords.CUT_WORD_SLACK_S）：
-          · 接缝落在词内或离词边界太近 → 挪到词外（起点往左、终点往右，宁可多留）；
-          · 仍落在句子中间 → 扩到句边界。
-        修完合并重叠、丢掉碎段。返回 (spans, 修了几处)。
-        """
-        import coords as _coords
-        slack = float(getattr(_coords, "CUT_WORD_SLACK_S", 0.10))
-        duration = float(data.get("duration") or 0.0)
-
-        words = []
-        for evidence in data.get("segment_evidence") or []:
-            for word in evidence.get("words") or []:
-                try:
-                    w0, w1 = float(word["start"]), float(word["end"])
-                except (KeyError, TypeError, ValueError):
-                    continue
-                if w1 > w0:
-                    words.append((w0, w1))
-        units = []
-        for segment in data.get("segments") or []:
-            try:
-                units.append((float(segment[0]), float(segment[1])))
-            except (TypeError, ValueError, IndexError):
-                continue
-        if not words and not units:
-            return list(spans), 0
-
-        def clamp(value):
-            value = max(0.0, value)
-            return min(duration, value) if duration else value
-
-        out = [[float(a), float(b)] for a, b in spans]
-        fixed = 0
-        for row in out:
-            for edge in (0, 1):
-                t = row[edge]
-                moved = None
-                for w0, w1 in words:
-                    if w0 - slack < t < w1 + slack:
-                        moved = clamp(w0 - slack) if edge == 0 else clamp(w1 + slack)
-                        break
-                if moved is None:
-                    for u0, u1 in units:
-                        if u0 - slack < t < u1 + slack:
-                            moved = (clamp(u0 - slack) if edge == 0
-                                     else clamp(u1 + slack))
-                            break
-                if moved is not None and abs(moved - t) > 0.01:
-                    row[edge] = moved
-                    fixed += 1
-
-        out.sort()
-        merged = []
-        for a, b in out:
-            if b - a < 0.3:
-                continue
-            if merged and a <= merged[-1][1] + 0.02:
-                merged[-1][1] = max(merged[-1][1], b)
-            else:
-                merged.append([a, b])
-        if fixed:
-            self.log("   自检换位：%d 处接缝避开词/句中间（%d → %d 段）"
-                     % (fixed, len(spans), len(merged)))
-        return [(a, b) for a, b in merged], fixed
-
 
     def finalize_cut_points(self, data, spans, logs, source_path=None):
         """Finalize one semantic-safe, waveform-aligned timeline revision.

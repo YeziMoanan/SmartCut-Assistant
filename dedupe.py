@@ -102,13 +102,6 @@ def _score_span(segs, sem, a: float, b: float):
     return score, detail
 
 
-def _block_sim(texts, i, j, k=3):
-    """比较 i、j 各往前 k 句的文本相似度（单句太短不可靠）。"""
-    a = "".join(texts[max(0, i - k + 1):i + 1])
-    b = "".join(texts[max(0, j - k + 1):j + 1])
-    return _similarity(a, b)
-
-
 def _extend(texts, i, j, step, win: int = 6, min_s: float = 0.30,
             patience: int = 5, max_steps: int = 600):
     """从 (i, j) 往 step 方向逐句对齐，返回匹配上的 [(i, j), ...]。

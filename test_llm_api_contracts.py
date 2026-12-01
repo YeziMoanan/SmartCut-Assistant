@@ -151,18 +151,17 @@ class RemoteContractTests(unittest.TestCase):
         self.assertIn("专业词及短句均为speech", sent.call_args.args[1])
 
     def test_subtitle_grouping_and_fixed_count_are_validated(self):
-        import sync_server
         client = self.client("analyst")
         user = "1: 0~1 你好\n2: 1~2 世界"
         with mock.patch.object(client, "_send", side_effect=[
                 '{"groups":[[1],[1]],"reason":"重复"}',
                 '{"groups":[[1,2]],"reason":"合并"}']) as sent:
-            answer = client.chat(sync_server.POLISH_SYS, user)
+            answer = client.chat(contracts.PROMPTS["subtitle_groups"], user)
         self.assertEqual([[1, 2]], json.loads(answer)["groups"])
         self.assertEqual(2, sent.call_count)
         with mock.patch.object(client, "_send", side_effect=[
                 '{"fixed":["你好"]}', '{"fixed":["你好","世界"]}']) as sent:
-            answer = client.chat(sync_server.CALIBRATE_SYS, "1 | 0~1 | 你好\n2 | 1~2 | 世界")
+            answer = client.chat(contracts.PROMPTS["subtitle_fixed"], "1 | 0~1 | 你好\n2 | 1~2 | 世界")
         self.assertEqual(2, len(json.loads(answer)["fixed"]))
 
     def test_proofread_contract_keeps_only_writable_numbered_rows(self):

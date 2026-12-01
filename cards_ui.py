@@ -1,28 +1,20 @@
 # -*- coding: utf-8 -*-
-"""
-共享素材、字幕、设置与预览组件
-
-左边是缩略图网格，每张卡片一段素材：
-    双击不预览，单击选中；选好点导出，要么每段一个文件，要么拼成一条。
-"""
+"""正式主窗口共用的字幕、训练、模型及片段预览组件。"""
 
 from __future__ import annotations
 
-import json
 import os
 import sys
-import shutil
-import tempfile
 import time
 import atexit
 
-from PySide6.QtCore import Slot, QEvent, QMimeData, QThread, QTimer, Qt, QUrl, Signal
-from PySide6.QtGui import QAction, QColor, QDrag, QFont, QPixmap
+from PySide6.QtCore import QThread, QTimer, Qt, QUrl, Signal
+from PySide6.QtGui import QColor, QFont, QPixmap
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog,
+    QAbstractItemView, QApplication, QComboBox, QDialog, QFileDialog,
     QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
     QInputDialog, QListWidgetItem, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
-    QMenu, QMenuBar, QScrollArea, QSlider, QSpinBox, QVBoxLayout, QWidget,
+    QSlider, QVBoxLayout, QWidget,
 )
 
 try:
@@ -32,41 +24,24 @@ try:
 except ImportError:          # 没有 Qt 多媒体时退回系统播放器
     HAS_QT_MEDIA = False
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
+import export as exporter
+import index as indexer
+import state_store
+from product_info import PRODUCT_ID, PRODUCT_NAME, VERSION, credits_html
 
-import export as exporter  # noqa: E402
-import index as indexer  # noqa: E402
-import tagger  # noqa: E402
-import state_store  # noqa: E402
-from product_info import PRODUCT_ID, PRODUCT_NAME, VERSION, credits_html  # noqa: E402
 
-CAT_COLORS = {
-    "挖矿": ("#2b2116", "#e8b96a"),
-    "合成": ("#1f2a1c", "#9ad07f"),
-    "机器": ("#1b2633", "#7fc8ff"),
-    "建造": ("#2a2233", "#c39bff"),
-    "战斗": ("#331d1d", "#ff9c9c"),
-    "探索": ("#1c2f2c", "#7fe0cf"),
-    "整理": ("#262626", "#b9c3cf"),
-    "闲聊": ("#2b2b1c", "#e0d68a"),
-}
-
-VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".flv", ".ts", ".avi", ".m4v", ".webm"}
-CARD_W, CARD_H = 268, 234
-THUMB_W, THUMB_H = 256, 144
+def __getattr__(name):
+    # 老脚本仍可从这里导入设置窗口；只在需要时加载正式实现。
+    if name == "SettingsDialog":
+        from ui_settings import SettingsDialogV2
+        return SettingsDialogV2
+    raise AttributeError(name)
 
 
 def fmt(t: float) -> str:
     t = max(0.0, t)
     m, s = int(t // 60), t % 60
     return f"{m:02d}:{s:04.1f}"
-
-
-def index_dir_for(src: str) -> str:
-    """索引放固定工作目录，不再写源文件旁边（桌面/只读目录会拒绝访问）。"""
-    stem = os.path.splitext(os.path.basename(src))[0] or "素材"
-    return os.path.join(indexer.work_root(), "索引", stem)
 
 
 _FAULT_LOG = None
@@ -156,9 +131,6 @@ DEFAULT_SETTINGS = {
     "out_single": "",
     "out_merge": "",
     "out_autocut": "",
-    # 智能剪辑把素材压到原来时长的多少。0.3 = 只留 30%。
-    # 实测一份人工剪辑成片留了 27%，所以默认 0.30。
-    "autocut_ratio": "0.30",
     # 输出保留哪些音轨（音轨序号，从 1 起，逗号分隔）。空 = 自动去掉静音轨。
     "autocut_tracks": "",
     # 训练产物（转写缓存/中间文件）放哪。留空 = 工具目录\cache_learn
@@ -166,9 +138,6 @@ DEFAULT_SETTINGS = {
     # 单个卡片（片段）最长多少秒，± 是允许的浮动；重新分析后生效
     "card_max": "45",
     "card_tol": "6",
-    # 音轨输出方式：mix = 选中的混成一条（默认，播放器能听到全部）
-    #               tracks = 保持多条独立音轨（后期要用可分轨）
-    "mix_mode": "mix",
     # 是否生成卡片缩略图。一句一张卡时有两千多张，机械盘上要 9 分钟；
     # 挑片主要看台词，需要看图时双击卡片会立刻抓那一帧。
     "thumbs": "0",
@@ -193,13 +162,6 @@ DEFAULT_SETTINGS = {
     "llm_api_model": "",
     "llm_api_timeout": 120,
 }
-
-OUT_KINDS = [
-    ("out_single", "每段导出", "导出选中里的每一段，各存一个文件"),
-    ("out_merge", "合并成一条", "把选中的片段按顺序拼成一条成片"),
-    ("out_autocut", "智能剪辑", "自动剪空段后出的成片"),
-]
-
 
 def load_settings() -> dict:
     return state_store.Settings(state_store.read(SETTINGS_PATH), DEFAULT_SETTINGS)
@@ -794,156 +756,6 @@ class SubtitleDialog(_SafeCloseDialog):
         self.log.appendPlainText("开始烧录…")
 
 
-class TrackDialog(_SafeCloseDialog):
-    """剪辑前选择保留哪些音轨。"""
-
-    def __init__(self, parent, src):
-        super().__init__(parent)
-        self.src = src
-        self.setWindowTitle("音轨")
-        self.setMinimumWidth(620)
-        root = QVBoxLayout(self)
-        root.addWidget(QLabel("勾选要保留的音轨。剪辑和导出只输出勾中的轨道。"))
-
-        self.log = QPlainTextEdit()
-        self.log.setReadOnly(True)
-        self.log.setFixedHeight(80)
-        root.addWidget(self.log)
-
-        self.list = QListWidget()
-        self.list.setFixedHeight(180)
-        root.addWidget(self.list)
-
-        btns = QHBoxLayout()
-        b_play = QPushButton("试听选中")
-        b_play.setToolTip("播 12 秒，听一下这条轨到底是什么声音")
-
-        b_auto = QPushButton("全选")
-        b_play.clicked.connect(self.preview_track)
-        b_auto.clicked.connect(self.auto_pick)
-        b_save = QPushButton("保存")
-        b_save.setObjectName("primary")
-        b_save.clicked.connect(self.save)
-        b_close = QPushButton("取消")
-        b_close.clicked.connect(self.reject)
-        btns.addWidget(b_play)
-        btns.addWidget(b_auto)
-        btns.addStretch(1)
-        btns.addWidget(b_close)
-        btns.addWidget(b_save)
-        root.addLayout(btns)
-
-        self.src = src
-        self.info = {}
-        self.loading = True
-        self.worker = TrackProbeWorker(src)
-        self.worker.done.connect(self.fill)
-        self.worker.err.connect(lambda e: self.log.appendPlainText("探测失败：%s" % e))
-        self.worker.start()
-
-    def fill(self, levels):
-        self.loading = False
-        cfg = load_settings().get("autocut_tracks", "")
-        chosen = set()
-        for part in (cfg or "").split(","):
-            part = part.strip()
-            if part.isdigit():
-                chosen.add(int(part) - 1)
-        if not chosen:
-            # 默认全勾：不去猜哪条是静音（猜错过），让玩家自己取消不要的
-            chosen = set(x["ordinal"] for x in levels)
-        self.list.clear()
-        for x in levels:
-            txt = "音轨 %d   %s   电平 %.1f dB" % (
-                x["ordinal"] + 1, x["label"], x["db"])
-            it = QListWidgetItem(txt)
-            it.setData(Qt.UserRole, x["ordinal"])
-            it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
-            it.setCheckState(Qt.Checked if x["ordinal"] in chosen else Qt.Unchecked)
-            self.list.addItem(it)
-        self.log.appendPlainText(
-            "共 %d 条音轨。请自己勾选要用的（不勾就用不了），"
-            "多条会混音成一条输出。" % len(levels))
-
-    def preview_track(self):
-        """播选中音轨的 12 秒，让玩家用耳朵确认是哪一条。
-
-        光看电平看不出“这是游戏声还是我说话”，试听最直接。
-        """
-        it = self.list.currentItem()
-        if it is None:
-            self.log.appendPlainText("先在列表里选中一条音轨")
-            return
-        idx = int(it.data(Qt.UserRole))
-        src = getattr(self, "src", "") or ""
-        if not src or not os.path.isfile(src):
-            self.log.appendPlainText("源文件不在了，没法试听")
-            return
-        import index as indexer
-        import tempfile
-        import subprocess
-        ff = indexer.find_ffmpeg()
-        out = os.path.join(indexer.temp_root(),
-                           "试听_%d.wav" % (idx + 1))
-        # 从 1/4 处开始取，避开开头的空白
-        start = 0
-        try:
-            start = max(0.0, float(self.info.get("duration", 0)) * 0.25)
-        except Exception:  # noqa: BLE001
-            pass
-        cmd = [ff, "-hide_banner", "-loglevel", "error", "-y",
-               "-ss", "%.1f" % start, "-t", "12", "-i", src,
-               "-map", "0:a:%d" % idx, "-ac", "2", "-ar", "44100", out]
-        try:
-            subprocess.run(cmd, capture_output=True, timeout=60,
-                           creationflags=0x08000000)
-            if os.path.isfile(out) and os.path.getsize(out) > 1000:
-                os.startfile(out)          # 用系统播放器放
-                self.log.appendPlainText(
-                    "正在试听 音轨 %d（从 %.0f 秒开始 12 秒）" % (idx + 1, start))
-            else:
-                self.log.appendPlainText("这条轨抽不出声音（可能是空轨）")
-        except Exception as exc:  # noqa: BLE001
-            self.log.appendPlainText("试听失败：%s" % str(exc)[:80])
-
-    def auto_pick(self):
-        for i in range(self.list.count()):
-            self.list.item(i).setCheckState(Qt.Checked)
-
-    def save(self):
-        picked = []
-        for i in range(self.list.count()):
-            it = self.list.item(i)
-            if it.checkState() == Qt.Checked:
-                picked.append(str(it.data(Qt.UserRole) + 1))
-        self.picked = [int(x) - 1 for x in picked]     # 0 基，方便直接用
-        try:
-            cfg = load_settings()
-            cfg["autocut_tracks"] = ",".join(picked)
-            save_settings(cfg)
-        except (OSError, ValueError) as exc:
-            QMessageBox.warning(self, "音轨未保存", str(exc))
-            return
-        self.log.appendPlainText("已保存：保留 %d 条音轨" % len(picked))
-        self.accept()
-
-
-class TrackProbeWorker(QThread):
-    done = Signal(list)
-    err = Signal(str)
-
-    def __init__(self, src):
-        super().__init__()
-        self.src = src
-
-    def run(self):
-        try:
-            import autocut
-            self.done.emit(autocut.probe_track_levels(self.src))
-        except Exception as exc:  # noqa: BLE001
-            self.err.emit("%s: %s" % (type(exc).__name__, exc))
-
-
 class DropList(QListWidget):
     """能拖文件进来的列表。拖文件夹会把它里面的视频都加进来。"""
 
@@ -1382,518 +1194,6 @@ class ModelDialog(_SafeCloseDialog):
         models.delete(tier)
         self._refresh()
         self.status.setText("已删除")
-
-
-class SettingsDialog(QDialog):
-
-    def _open_style_dialog(self):
-        """从设置直接调字幕样式（不需要素材）。"""
-        try:
-            SubtitleDialog(self, {}).exec()
-        except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(self, "字幕样式打不开", str(exc))
-    """设置导出目录。留空表示用默认目录。"""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("设置")
-        self.setMinimumWidth(760)
-        self.cfg = load_settings()
-
-        root = QVBoxLayout(self)
-        root.setContentsMargins(18, 16, 18, 14)
-        root.setSpacing(10)
-
-        tip = QLabel("各类导出可以分别指定文件夹。留空 = 输出到工作目录\\导出\\<素材名>。\n"
-                     "支持占位符：{素材名} = 素材文件名，{源目录} = 素材所在目录。")
-        tip.setObjectName("muted")
-        tip.setWordWrap(True)
-        root.addWidget(tip)
-
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(10)
-        grid.setVerticalSpacing(9)
-        self.edits = {}
-        for row, (key, label, hint) in enumerate(OUT_KINDS):
-            lb = QLabel(label)
-            lb.setMinimumWidth(84)
-            ed = QLineEdit(self.cfg.get(key, ""))
-            ed.setPlaceholderText("留空 = 默认目录")
-            btn_pick = QPushButton("选择…")
-            btn_pick.setFixedWidth(72)
-            btn_default = QPushButton("默认")
-            btn_default.setFixedWidth(60)
-            btn_pick.clicked.connect(lambda _=False, e=ed: self._pick(e))
-            btn_default.clicked.connect(lambda _=False, e=ed: e.setText(""))
-            grid.addWidget(lb, row, 0)
-            grid.addWidget(ed, row, 1)
-            grid.addWidget(btn_pick, row, 2)
-            grid.addWidget(btn_default, row, 3)
-            hint_lb = QLabel(hint)
-            hint_lb.setObjectName("muted")
-            grid.addWidget(hint_lb, row, 4)
-            self.edits[key] = ed
-        grid.setColumnStretch(1, 1)
-        root.addLayout(grid)
-
-            # 卡片（单个片段）长度：太长会混进不相关内容
-        card_row = QHBoxLayout()
-        lb_c = QLabel("片段最长")
-        lb_c.setMinimumWidth(84)
-        self.cardmax_edit = QLineEdit(self.cfg.get("card_max", "45"))
-        self.cardmax_edit.setFixedWidth(70)
-        lb_t = QLabel("秒    ±")
-        self.cardtol_edit = QLineEdit(self.cfg.get("card_tol", "6"))
-        self.cardtol_edit.setFixedWidth(60)
-        lb_t2 = QLabel("秒    重新分析后生效")
-        lb_t2.setObjectName("muted")
-        card_row.addWidget(lb_c)
-        card_row.addWidget(self.cardmax_edit)
-        card_row.addWidget(lb_t)
-        card_row.addWidget(self.cardtol_edit)
-        card_row.addWidget(lb_t2)
-        card_row.addStretch(1)
-        # 片段长度已不再需要：现在一句就是一段
-        for _w in (self.cardmax_edit, self.cardtol_edit):
-            _w.setEnabled(False)
-            _w.setToolTip("已废弃：现在一句话就是一个片段")
-        lb_c.setEnabled(False)
-        lb_t.setEnabled(False)
-        lb_t2.setText("（已废弃：一句一段）")
-        # （片段长度已废弃，不再显示）
-
-        mode_row = QHBoxLayout()
-        lb_m = QLabel("卡片切法")
-        lb_m.setMinimumWidth(84)
-        self.cardmode = QComboBox()
-        self.cardmode.addItem("按段落合并（推荐）", "paragraph")
-        self.cardmode.addItem("一句一卡（最细）", "sentence")
-        _cm = self.cfg.get("card_mode", "paragraph")
-        _i = self.cardmode.findData(_cm)
-        if _i >= 0:
-            self.cardmode.setCurrentIndex(_i)
-        lb_m2 = QLabel("切点永远落在句子边界，不会切半句")
-        lb_m2.setObjectName("muted")
-        mode_row.addWidget(lb_m)
-        mode_row.addWidget(self.cardmode)
-        mode_row.addWidget(lb_m2)
-        mode_row.addStretch(1)
-        # （卡片切法已固定为一句一卡，不再显示）
-
-        edit_mode_row = QHBoxLayout()
-        lb_em = QLabel("剪辑模式")
-        lb_em.setMinimumWidth(84)
-        self.edit_mode = QComboBox()
-        import edit_modes as _edit_modes
-        for key, label, desc in _edit_modes.choices():
-            self.edit_mode.addItem(label, key)
-            self.edit_mode.setItemData(self.edit_mode.count() - 1, desc, Qt.ToolTipRole)
-        _em = self.edit_mode.findData(_edit_modes.normalize(self.cfg.get("edit_mode")))
-        self.edit_mode.setCurrentIndex(max(0, _em))
-        tip_em = QLabel("模式决定内容结构；力度只决定保留多少")
-        tip_em.setObjectName("muted")
-        edit_mode_row.addWidget(lb_em)
-        edit_mode_row.addWidget(self.edit_mode)
-        edit_mode_row.addWidget(tip_em)
-        edit_mode_row.addStretch(1)
-        root.addLayout(edit_mode_row)
-
-        # 百分比是唯一的用户力度设置；内部档位仅用于兼容旧模型提示词。
-        ratio_row = QHBoxLayout()
-        lb_ratio = QLabel("剪辑保留比例")
-        lb_ratio.setMinimumWidth(84)
-        self.keep_ratio = QSpinBox()
-        self.keep_ratio.setRange(15, 100)
-        self.keep_ratio.setSuffix(" %")
-        self.keep_ratio.setFixedWidth(88)
-        try:
-            self.keep_ratio.setValue(int(float(self.cfg.get("keep_ratio", 0.75)) * 100))
-        except (TypeError, ValueError):
-            self.keep_ratio.setValue(75)
-        _tip_ratio = QLabel("15%~100%：越低剪得越狠；无对白长空段始终清理")
-        _tip_ratio.setObjectName("muted")
-        ratio_row.addWidget(lb_ratio)
-        ratio_row.addWidget(self.keep_ratio)
-        ratio_row.addWidget(_tip_ratio)
-        ratio_row.addStretch(1)
-        root.addLayout(ratio_row)
-
-        # 智能剪辑模型来源。字段名与 API 后端约定一致；这里只负责配置，
-        # 不测试连接，也绝不把 Key 写进界面日志。
-        import ai_api_settings as _ai_api
-        api_frame = QFrame()
-        api_frame.setFrameShape(QFrame.StyledPanel)
-        api_grid = QGridLayout(api_frame)
-        api_grid.setContentsMargins(10, 8, 10, 8)
-        api_grid.setHorizontalSpacing(8)
-        api_grid.setVerticalSpacing(6)
-        api_title = QLabel("智能剪辑模型")
-        api_title.setStyleSheet("font-weight:600;")
-        api_grid.addWidget(api_title, 0, 0, 1, 2)
-        self.llm_provider = QComboBox()
-        for _pid, _label, _url in _ai_api.PROVIDERS:
-            self.llm_provider.addItem(_label, _pid)
-        _provider = _ai_api.normalize_provider(self.cfg.get("llm_provider"))
-        self.llm_provider.setCurrentIndex(max(
-            0, self.llm_provider.findData(_provider)))
-        self.llm_api_base_url = QLineEdit(
-            str(self.cfg.get("llm_api_base_url") or ""))
-        self.llm_api_base_url.setPlaceholderText(
-            "例如 https://api.example.com/v1")
-        self.llm_api_key = QLineEdit(str(self.cfg.get("llm_api_key") or ""))
-        self.llm_api_key.setEchoMode(QLineEdit.Password)
-        self.llm_api_key.setPlaceholderText("服务要求时填写；不会显示在日志中")
-        self.llm_api_model = QLineEdit(
-            str(self.cfg.get("llm_api_model") or ""))
-        self.llm_api_model.setPlaceholderText("例如 gpt-4.1-mini / deepseek-chat")
-        self.llm_api_timeout = QSpinBox()
-        self.llm_api_timeout.setRange(_ai_api.MIN_TIMEOUT, _ai_api.MAX_TIMEOUT)
-        self.llm_api_timeout.setSuffix(" 秒")
-        self.llm_api_timeout.setValue(_ai_api.normalize_timeout(
-            self.cfg.get("llm_api_timeout")))
-        for _row_i, (_label, _widget) in enumerate((
-                ("提供方", self.llm_provider),
-                ("接口地址", self.llm_api_base_url),
-                ("API Key", self.llm_api_key),
-                ("模型名", self.llm_api_model),
-                ("请求超时", self.llm_api_timeout)), start=1):
-            _lab = QLabel(_label)
-            _lab.setMinimumWidth(64)
-            api_grid.addWidget(_lab, _row_i, 0)
-            api_grid.addWidget(_widget, _row_i, 1)
-        api_grid.setColumnStretch(1, 1)
-        self._llm_last_provider = _provider
-        self.llm_provider.currentIndexChanged.connect(self._sync_llm_provider)
-        self._sync_llm_provider()
-        root.addWidget(api_frame)
-        # 目标时长：0=自动（按原片比例）；填数字=按你要的分钟数剪
-        tgt_row = QHBoxLayout()
-        lb_tg = QLabel("时长上限")
-        lb_tg.setMinimumWidth(84)
-        from PySide6.QtWidgets import QSpinBox as _QSB2
-        self.target_spin = _QSB2()
-        self.target_spin.setRange(0, 90)
-        self.target_spin.setSuffix(" 分钟")
-        self.target_spin.setSpecialValueText("不限")
-        self.target_spin.setFixedWidth(110)
-        try:
-            self.target_spin.setValue(int(float(
-                self.cfg.get("target_min", "0") or 0)))
-        except (TypeError, ValueError):
-            self.target_spin.setValue(0)
-        tip_tg = QLabel("不限=按内容走，尽量不丢剧情（推荐）；填数字=超过这个长度才按价值裁")
-        tip_tg.setObjectName("muted")
-        tgt_row.addWidget(lb_tg)
-        tgt_row.addWidget(self.target_spin)
-        tgt_row.addWidget(tip_tg)
-        tgt_row.addStretch(1)
-        root.addLayout(tgt_row)
-        skip_row = QHBoxLayout()
-        from PySide6.QtWidgets import QCheckBox as _QCB
-        self.skip_dir_chk = _QCB("跳过导演审片（仍按剧本初剪，速度更快）")
-        self.skip_dir_chk.setChecked(
-            str(self.cfg.get("skip_director", "0")) in ("1", "true", "True"))
-        skip_row.addWidget(QLabel("导演"))
-        skip_row.addWidget(self.skip_dir_chk)
-        skip_row.addStretch(1)
-        root.addLayout(skip_row)
-
-        thumb_row = QHBoxLayout()
-        from PySide6.QtWidgets import QCheckBox
-        self.thumb_chk = QCheckBox("生成卡片缩略图")
-        self.thumb_chk.setChecked(str(self.cfg.get("thumbs", "0")) not in
-                                  ("0", "false", "False", ""))
-        tip_th = QLabel("开启后每张卡抓一帧，一句一卡时约 9 分钟；关闭则图片区显示台词")
-        tip_th.setObjectName("muted")
-        thumb_row.addWidget(QLabel("缩略图"))
-        thumb_row.addWidget(self.thumb_chk)
-        thumb_row.addWidget(tip_th)
-        thumb_row.addStretch(1)
-        root.addLayout(thumb_row)
-
-        # 出片带字幕：字幕功能本身还封着（样式对话框没开放），
-        # 但「成片时间轴」已经能对上，所以至少让成片能带字幕出去。
-        sub_row = QHBoxLayout()
-        self.burn_chk = QCheckBox("出片时把字幕烧进画面")
-        self.burn_chk.setChecked(
-            str(self.cfg.get("burn_subs", "0")) in ("1", "true", "True"))
-        tip_sb = QLabel("关掉也照样生成 _字幕.srt / _字幕.ass（B站、抖音可直接传）")
-        tip_sb.setObjectName("muted")
-        sub_row.addWidget(QLabel("字幕"))
-        _b_style = QPushButton("字幕样式…")
-        _b_style.setFixedHeight(24)
-        _b_style.clicked.connect(self._open_style_dialog)
-        sub_row.addWidget(_b_style)
-        sub_row.addWidget(self.burn_chk)
-        sub_row.addWidget(tip_sb)
-        sub_row.addStretch(1)
-        root.addLayout(sub_row)
-
-        # 自动配 BGM：曲库可在下面直接换，电平/段长等在 conf\bgm.json
-        bgm_row = QHBoxLayout()
-        self.bgm_chk = QCheckBox("自动配 BGM")
-        self.bgm_chk.setChecked(
-            str(self.cfg.get("bgm", "1")) in ("1", "true", "True"))
-        try:
-            import bgm as _bgm
-            _cfg_bgm = _bgm.load_conf()
-        except Exception:  # noqa: BLE001
-            _bgm, _cfg_bgm = None, {}
-        self._opening_bgm_conf = _cfg_bgm
-        bgm_row.addWidget(QLabel("BGM"))
-        bgm_row.addWidget(self.bgm_chk)
-        bgm_row.addStretch(1)
-        root.addLayout(bgm_row)
-
-        bgmdir_row = QHBoxLayout()
-        lb_bd = QLabel("BGM 曲库")
-        lb_bd.setMinimumWidth(84)
-        self.bgmdir_edit = QLineEdit(str(_cfg_bgm.get("folder", "") or ""))
-        self.bgmdir_edit.setPlaceholderText("选择一个放 BGM 的文件夹（mp3/wav/flac/m4a）")
-        b_bd = QPushButton("选择…")
-        b_bd.setFixedWidth(72)
-        b_bd.clicked.connect(lambda: self._pick_dir(self.bgmdir_edit))
-        self.bgmn_lb = QLabel("")
-        self.bgmn_lb.setObjectName("muted")
-        self.bgmn_lb.setMinimumWidth(64)
-        bgmdir_row.addWidget(lb_bd)
-        bgmdir_row.addWidget(self.bgmdir_edit, 1)
-        bgmdir_row.addWidget(b_bd)
-        bgmdir_row.addWidget(self.bgmn_lb)
-        root.addLayout(bgmdir_row)
-        self.bgmdir_edit.textChanged.connect(self._count_bgm)
-        self._count_bgm()
-
-        # BGM 音量：默认 -22 dBFS（人声约 -20，BGM 略低于人声），固定电平不闪避
-        bgmvol_row = QHBoxLayout()
-        lb_bv = QLabel("BGM 音量")
-        lb_bv.setMinimumWidth(84)
-        from PySide6.QtWidgets import QDoubleSpinBox as _QDSB
-        self.bgmvol = _QDSB()
-        self.bgmvol.setRange(-80.0, -6.0)
-        self.bgmvol.setSingleStep(1.0)
-        self.bgmvol.setDecimals(0)
-        self.bgmvol.setSuffix(" dB")
-        self.bgmvol.setFixedWidth(96)
-        try:
-            _lv = float(_cfg_bgm.get("level_db", -22) or -22)
-        except (TypeError, ValueError):
-            _lv = -22.0
-        self.bgmvol.setValue(_lv)
-        tip_bv = QLabel("数值越小越轻；默认 -22（全片固定电平，不闪避）")
-        tip_bv.setObjectName("muted")
-        bgmvol_row.addWidget(lb_bv)
-        bgmvol_row.addWidget(self.bgmvol)
-        bgmvol_row.addWidget(tip_bv)
-        bgmvol_row.addStretch(1)
-        root.addLayout(bgmvol_row)
-
-        # 音量均衡：曲子本身有前奏/副歌/间奏，电平能差 6~10 dB，
-        # 只乘一个系数会让副歌盖住人声。均衡是按 2 秒窗口把起伏拉平。
-        bgmeven_row = QHBoxLayout()
-        lb_be = QLabel("音量均衡")
-        lb_be.setMinimumWidth(84)
-        self.bgmeven_chk = QCheckBox("按响度拉齐（不同曲子听起来一样响）")
-        self.bgmeven_chk.setChecked(
-            str(_cfg_bgm.get("loudness_norm", "1")) in ("1", "true", "True"))
-        tip_be = QLabel("顺带把曲内起伏拉平；关掉 = 只按 RMS 归一")
-        tip_be.setObjectName("muted")
-        bgmeven_row.addWidget(lb_be)
-        bgmeven_row.addWidget(self.bgmeven_chk)
-        bgmeven_row.addWidget(tip_be)
-        bgmeven_row.addStretch(1)
-        root.addLayout(bgmeven_row)
-
-        tip_bg = QLabel("段长、循环淡化在 conf\\bgm.json 里调")
-        tip_bg.setObjectName("muted")
-        root.addWidget(tip_bg)
-
-        # 训练产物目录
-        traindir_row = QHBoxLayout()
-        lb_td = QLabel("训练目录")
-        lb_td.setMinimumWidth(84)
-        self.traindir_edit = QLineEdit(self.cfg.get("train_dir", ""))
-        self.traindir_edit.setPlaceholderText("留空 = 工具目录\\cache_learn")
-        b_td = QPushButton("选择…")
-        b_td.setFixedWidth(72)
-        b_td.clicked.connect(lambda: self._pick_dir(self.traindir_edit))
-        traindir_row.addWidget(lb_td)
-        traindir_row.addWidget(self.traindir_edit, 1)
-        traindir_row.addWidget(b_td)
-        root.addLayout(traindir_row)
-
-        # 智能剪辑的保留比例
-        ratio_row = QHBoxLayout()
-        lb = QLabel("剪辑保留比例")
-        lb.setMinimumWidth(84)
-        self.ratio_edit = QLineEdit(self.cfg.get("autocut_ratio", "0.30"))
-        self.ratio_edit.setFixedWidth(90)
-        tip2 = QLabel("0.30 = 只留 30% 的时长（60 分钟 → 18 分钟）；填 0 取消按时长裁剪")
-        tip2.setObjectName("muted")
-        ratio_row.addWidget(lb)
-        ratio_row.addWidget(self.ratio_edit)
-        ratio_row.addWidget(tip2)
-        ratio_row.addStretch(1)
-        self.ratio_edit.setEnabled(False)
-        self.ratio_edit.setToolTip("已废弃：改由本地模型逐句判断该留哪些")
-        tip2.setText("（已废弃：由模型判断，不再按比例截断）")
-        # （保留比例已废弃，不再显示）
-
-        btns = QHBoxLayout()
-        preview = QPushButton("按当前素材预览实际路径…")
-        preview.clicked.connect(self._preview)
-        btns.addWidget(preview)
-        btns.addStretch(1)
-        ok = QPushButton("保存")
-        ok.setObjectName("primary")
-        ok.clicked.connect(self._save)
-        cancel = QPushButton("取消")
-        cancel.clicked.connect(self.reject)
-        btns.addWidget(cancel)
-        btns.addWidget(ok)
-        root.addLayout(btns)
-
-    def _count_bgm(self):
-        """曲库换了立刻显示有几首，免得选错文件夹还不知道。"""
-        try:
-            import bgm as _bgm
-            n = len(_bgm.list_tracks(self.bgmdir_edit.text().strip()))
-            self.bgmn_lb.setText(("%d 首" % n) if n else "没有音频")
-        except Exception:  # noqa: BLE001
-            self.bgmn_lb.setText("")
-
-    def _sync_llm_provider(self, *_args):
-        """Enable API fields and apply a provider URL preset non-destructively."""
-        import ai_api_settings
-        provider = ai_api_settings.normalize_provider(
-            self.llm_provider.currentData())
-        previous = getattr(self, "_llm_last_provider", provider)
-        current_url = self.llm_api_base_url.text().strip()
-        old_default = ai_api_settings.default_base_url(previous)
-        new_default = ai_api_settings.default_base_url(provider)
-        if provider != previous and (not current_url or current_url == old_default):
-            self.llm_api_base_url.setText(new_default)
-        elif provider != "local" and not current_url and new_default:
-            self.llm_api_base_url.setText(new_default)
-        enabled = ai_api_settings.is_remote(provider)
-        for widget in (self.llm_api_base_url, self.llm_api_key,
-                       self.llm_api_model, self.llm_api_timeout):
-            widget.setEnabled(enabled)
-        self._llm_last_provider = provider
-
-    def _pick_dir(self, edit):
-        d = QFileDialog.getExistingDirectory(self, "选择目录", edit.text().strip() or "")
-        if d:
-            edit.setText(d)
-
-    def _pick(self, edit):
-        start = edit.text().strip() or ""
-        if start and not os.path.isdir(start):
-            start = os.path.dirname(start) if os.path.dirname(start) else ""
-        d = QFileDialog.getExistingDirectory(self, "选择输出文件夹", start)
-        if d:
-            edit.setText(d)
-
-    def _preview(self):
-        src = getattr(self.parent(), "data", {}).get("source", "") or "示例素材.mp4"
-        lines = []
-        for key, label, _h in OUT_KINDS:
-            raw = self.edits[key].text().strip()
-            if raw:
-                stem = os.path.splitext(os.path.basename(src))[0]
-                srcdir = os.path.dirname(os.path.abspath(src))
-                d = raw.replace("{素材名}", stem).replace("{name}", stem) \
-                       .replace("{源目录}", srcdir).replace("{src_dir}", srcdir)
-                d = os.path.expandvars(d)
-            else:
-                d = export_dir_for(src)
-            lines.append("%s：\n    %s" % (label, d))
-        QMessageBox.information(self, "实际输出路径", "\n\n".join(lines))
-
-    def _save(self):
-        # Diff against the values presented when this dialog opened.
-        cfg = self.cfg.copy()
-        for k, _l, _h in OUT_KINDS:
-            cfg[k] = self.edits[k].text().strip()
-        cfg["autocut_ratio"] = self.ratio_edit.text().strip() or "0.30"
-        cfg["train_dir"] = self.traindir_edit.text().strip()
-        def _clamp(txt, dflt, lo, hi):
-            try:
-                return str(max(lo, min(hi, int(float(txt)))))
-            except (TypeError, ValueError):
-                return dflt
-        cfg["card_max"] = _clamp(self.cardmax_edit.text(), "45", 15, 300)
-        cfg["card_tol"] = _clamp(self.cardtol_edit.text(), "6", 0, 60)
-        cfg["card_mode"] = self.cardmode.currentData() or "paragraph"
-        cfg["thumbs"] = "1" if self.thumb_chk.isChecked() else "0"
-        # 百分比是唯一权威；旧 cut_level 只作为内部兼容字段自动派生。
-        try:
-            cfg["keep_ratio"] = round(self.keep_ratio.value() / 100.0, 2)
-        except Exception:
-            cfg["keep_ratio"] = 0.75
-        import cut_strength
-        cfg["cut_level"] = cut_strength.level_for_ratio(cfg["keep_ratio"])
-        cfg["edit_mode"] = self.edit_mode.currentData() or "gameplay"
-        cfg["target_min"] = str(int(self.target_spin.value()))
-        cfg["skip_director"] = "1" if self.skip_dir_chk.isChecked() else "0"
-        cfg["burn_subs"] = "1" if self.burn_chk.isChecked() else "0"
-        cfg["bgm"] = "1" if self.bgm_chk.isChecked() else "0"
-        import ai_api_settings
-        provider = ai_api_settings.normalize_provider(
-            self.llm_provider.currentData())
-        base_url = self.llm_api_base_url.text().strip()
-        model_name = self.llm_api_model.text().strip()
-        if ai_api_settings.is_remote(provider):
-            if not (base_url.startswith("https://") or
-                    base_url.startswith("http://")):
-                QMessageBox.warning(self, "设置未保存",
-                                    "AI API 接口地址必须以 http:// 或 https:// 开头。")
-                return
-            if not model_name:
-                QMessageBox.warning(self, "设置未保存", "请填写 AI API 模型名。")
-                return
-        cfg["llm_provider"] = provider
-        cfg["llm_api_base_url"] = base_url
-        cfg["llm_api_key"] = self.llm_api_key.text().strip()
-        cfg["llm_api_model"] = model_name
-        cfg["llm_api_timeout"] = ai_api_settings.normalize_timeout(
-            self.llm_api_timeout.value())
-        # BGM 曲库目录 / 音量存在 conf\bgm.json（那份配置管电平、段长等）
-        try:
-            import bgm as _bgm
-            _cur = self._opening_bgm_conf
-            _patch = {}
-            _fol = self.bgmdir_edit.text().strip()
-            if _fol != str(_cur.get("folder", "") or ""):
-                _patch["folder"] = _fol
-            try:
-                _vol = "%.0f" % float(self.bgmvol.value())
-            except (TypeError, ValueError):
-                _vol = ""
-            if _vol and abs(float(_cur.get("level_db", -22) or -22)
-                            - float(_vol)) > 0.01:
-                _patch["level_db"] = _vol
-            _ev = "1" if self.bgmeven_chk.isChecked() else "0"
-            if _ev != str(_cur.get("loudness_norm", "1")):
-                _patch["loudness_norm"] = _ev
-            if _patch:
-                _bgm.save_conf(_patch, baseline=getattr(_cur, "raw", _cur))
-        except (OSError, ValueError) as exc:
-            QMessageBox.warning(self, "保存失败", "BGM 配置未保存：%s" % exc)
-            return
-        try:
-            if isinstance(self.cfg, state_store.Settings):
-                self.cfg.save(SETTINGS_PATH, cfg)
-            else:
-                save_settings(cfg)
-        except (OSError, ValueError) as exc:
-            QMessageBox.warning(self, "保存失败", str(exc))
-            return
-        if isinstance(self.cfg, state_store.Settings):
-            self.cfg = load_settings()
-        else:
-            self.cfg = cfg
-        self.accept()
 
 
 class LiveBar(QProgressBar):

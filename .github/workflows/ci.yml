@@ -32,8 +32,6 @@ jobs:
             $_.FullName -notmatch '[\\/](?:\.venv|runtime|build|dist|发布版)[\\/]'
           }
           python -m py_compile $files.FullName
-      - name: Run unit tests
-        run: python -m unittest discover -q
       - name: Validate Premiere panel JavaScript
         run: node --check .\pr_bridge\js\main.js
 
@@ -51,10 +49,10 @@ jobs:
           $pair = @(Get-ChildItem -LiteralPath $dest -Recurse -File -Filter ffmpeg.exe)
           if ($pair.Count -ne 1 -or !(Test-Path (Join-Path $pair[0].DirectoryName 'ffprobe.exe'))) { throw 'Missing tool pair' }
           "SMARTCUT_FFMPEG_DIR=$($pair[0].DirectoryName)" >> $env:GITHUB_ENV
-      - name: Render real dual-audio 2 / 10 / 50 / 100 / 200 cut cases
+      - name: Run unit tests including real dual-audio timeline regressions
         env:
           SMARTCUT_REQUIRE_MEDIA_TEST: "1"
-        run: python -m unittest -v test_single_decode_renderer.RealTimelineRegressionTest
+        run: python -m unittest discover -q
   release-audit:
     runs-on: windows-2022
     env:

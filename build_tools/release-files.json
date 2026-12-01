@@ -195,6 +195,8 @@
     "director_multimodal.py",
     "docs/API模型.md",
     "docs/Premiere插件.md",
+    "docs/使用指南.md",
+    "docs/功能清单.md",
     "docs/单一入口迁移.md",
     "docs/字幕与工程.md",
     "docs/安装指南.md",

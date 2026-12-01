@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""新版对话框：音轨选择 + 给旧对话框套新外壳。"""
+"""桌面音轨设置与随应用分发的本地帮助。"""
 from __future__ import annotations
 
 from pathlib import Path
@@ -8,14 +8,42 @@ import audio_selection
 from memory_config import app_home
 import state_store
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import (
-    QCheckBox, QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget,
+    QCheckBox, QDialog, QHBoxLayout, QLabel, QMessageBox, QPushButton,
+    QTextBrowser, QVBoxLayout, QWidget,
 )
 
-import ui_theme
 from product_info import PRODUCT_NAME
 from ui_widgets import Panel
+
+
+def show_help(parent, name):
+    """Read bundled Markdown even when Windows has no .md association."""
+    path = Path(__file__).resolve().parent / name
+    if not path.is_file():
+        QMessageBox.warning(parent, "找不到教程", f"安装目录缺少 {name}。请检查源码包是否完整。")
+        return
+    dialog = QDialog(parent)
+    dialog.setWindowTitle(f"{path.stem} · {PRODUCT_NAME}")
+    dialog.resize(920, 680)
+    layout = QVBoxLayout(dialog)
+    reader = QTextBrowser(dialog)
+    reader.setOpenExternalLinks(True)
+    reader.setSource(QUrl.fromLocalFile(str(path)))
+    layout.addWidget(reader)
+    controls = QHBoxLayout()
+    back = QPushButton("上一页")
+    back.setEnabled(False)
+    reader.backwardAvailable.connect(back.setEnabled)
+    back.clicked.connect(reader.backward)
+    controls.addWidget(back)
+    controls.addStretch()
+    close = QPushButton("关闭")
+    close.clicked.connect(dialog.accept)
+    controls.addWidget(close)
+    layout.addLayout(controls)
+    dialog.exec()
 
 
 class AudioDialog(QDialog):

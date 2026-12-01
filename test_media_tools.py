@@ -12,7 +12,9 @@ class MediaToolsTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        # On Windows the runner's TEMP may use an 8.3 alias; the service
+        # returns resolved paths for both executable files.
+        self.root = Path(temp.name).resolve()
         env = patch.dict(os.environ, {"SMARTCUT_FFMPEG_DIR": "", "PATH": ""})
         env.start()
         self.addCleanup(env.stop)

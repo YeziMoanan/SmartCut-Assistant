@@ -13,6 +13,7 @@ import unittest
 
 import no_console
 import winproc
+from media_tools import resolve_tools
 
 
 @unittest.skipUnless(os.name == "nt", "Windows process creation flags")
@@ -151,10 +152,8 @@ class HiddenWindowsProcessTests(unittest.TestCase):
             self.assertEqual(no_console.PROCESS_FLAGS,
                              options["creationflags"] & no_console.PROCESS_FLAGS)
 
-    def test_real_ffmpeg_output_still_reaches_parent(self):
-        ffmpeg = Path(__file__).resolve().parent / "bin" / "ffmpeg.exe"
-        if not ffmpeg.is_file():
-            self.skipTest("FFmpeg not bundled")
+    def test_selected_external_ffmpeg_output_still_reaches_parent(self):
+        ffmpeg = resolve_tools().ffmpeg
         result = subprocess.run([str(ffmpeg), "-version"], capture_output=True,
                                 text=True, encoding="utf-8", timeout=15)
         self.assertEqual(0, result.returncode, result.stderr)

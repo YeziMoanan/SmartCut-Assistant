@@ -38,7 +38,7 @@ CONSTRAINT_FILE = os.path.join(BASE, "constraints-runtime.txt")
 STAMP = os.path.join(BASE, ".installed")
 DEPS_STAMP = os.path.join(VENV, ".smartcut-requirements.sha256")
 STARTER = os.path.join(BASE, "启动SmartCut.bat")
-FROZEN_APP = bool(getattr(sys, "frozen", False) and os.path.isfile(sys.executable))
+
 
 MIRROR = "https://pypi.tuna.tsinghua.edu.cn/simple"
 MIRROR_BACKUP = "https://mirrors.aliyun.com/pypi/simple"
@@ -103,36 +103,6 @@ def rule(title=""):
         log("=" * 62)
 
 
-def progress(label, done, total):
-    if total > 0:
-        pct = done * 100.0 / total
-        bar = "#" * int(pct / 4) + "-" * (25 - int(pct / 4))
-        sys.stdout.write("\r  %s [%s] %5.1f%%  %.0f/%.0f MB   "
-                         % (label, bar, pct, done / 1048576, total / 1048576))
-    else:
-        sys.stdout.write("\r  %s  %.0f MB   " % (label, done / 1048576))
-    sys.stdout.flush()
-
-
-def progress_done():
-    sys.stdout.write("\n")
-    sys.stdout.flush()
-
-
-def ask(prompt, default=True):
-    """没有交互终端时直接返回默认值（比如被计划任务唤起）。"""
-    if not sys.stdin or not sys.stdin.isatty():
-        return default
-    tail = " [Y/n] " if default else " [y/N] "
-    try:
-        ans = input("  " + prompt + tail).strip().lower()
-    except EOFError:
-        return default
-    if not ans:
-        return default
-    return ans in ("y", "yes", "是", "1")
-
-
 # --------------------------------------------------------------------------
 # 基础工具
 # --------------------------------------------------------------------------
@@ -152,9 +122,7 @@ def run(cmd, cwd=None, check=False, quiet=True):
 
 
 def script_command(script, *args):
-    """Run a project script from either the packaged EXE or source venv."""
-    if FROZEN_APP:
-        return [sys.executable, "--run-script", script, *map(str, args)]
+    """使用安装目录中的虚拟环境运行项目脚本。"""
     return [VENV_PY, script, *map(str, args)]
 
 
@@ -261,32 +229,6 @@ def venv_ok():
     return bool(v and v[:2] >= GOOD_PY)
 
 
-def use_bundled_runtime():
-    """包自带 Python 运行时（runtime\\python + .venv）时，直接修 pyvenv.cfg 用起来。
-
-    新电脑可能连 Python 都没装，所以 1.0.1 的包带运行时；这里优先用它，
-    不建环境、不联网、不 pip install。
-    """
-    base = os.path.join(BASE, "runtime", "python", "python.exe")
-    if not (os.path.isfile(base) and os.path.isfile(VENV_PY)):
-        return False
-    cfg = os.path.join(VENV, "pyvenv.cfg")
-    txt = ("home = %s\ninclude-system-site-packages = false\n"
-           "version = 3.14.4\nexecutable = %s\ncommand = portable\n"
-           % (os.path.join(BASE, "runtime", "python"), base))
-    try:
-        with open(cfg, "w", encoding="utf-8") as fh:
-            fh.write(txt)
-    except OSError:
-        return False
-    r = run([VENV_PY, "-c", "import faster_whisper, PySide6, cv2, numpy;print('ok')"])
-    if r.returncode == 0 and "ok" in (r.stdout or ""):
-        log("  使用包自带的 Python 运行时（本机无需安装 Python）")
-        return True
-    log("  自带运行时不可用，改为常规安装：%s" % (r.stderr or r.stdout or "")[-200:])
-    return False
-
-
 def ensure_venv(base_py):
     rule("第 1 步 / 共 5 步 · 建运行环境")
     if venv_ok():
@@ -312,17 +254,6 @@ def ensure_venv(base_py):
 # 步骤 2：依赖
 # --------------------------------------------------------------------------
 def deps_ok():
-    if FROZEN_APP:
-        try:
-            import av  # noqa: F401
-            import cv2  # noqa: F401
-            import numpy  # noqa: F401
-            import onnxruntime  # noqa: F401
-            import PySide6  # noqa: F401
-            import faster_whisper  # noqa: F401
-            return True
-        except ImportError:
-            return False
     if not os.path.isfile(VENV_PY):
         return False
     r = run([VENV_PY, "-c", "import faster_whisper, PySide6, cv2, numpy, av, "
@@ -442,12 +373,6 @@ def ensure_llm():
 
 def ensure_deps():
     rule("第 2 步 / 共 5 步 · 安装依赖（约 500 MB，需联网）")
-    if FROZEN_APP:
-        if deps_ok():
-            log("  成品程序已内置运行依赖，跳过 Python/venv/pip。")
-            return True
-        log("  [X] 成品程序运行库不完整，请重新下载完整 ZIP。")
-        return False
     if not os.path.isfile(REQ_FILE):
         log("  [X] 找不到 requirements.txt")
         return False
@@ -627,11 +552,10 @@ def ensure_shortcut():
         return True
 
     lnk = os.path.join(desktop, PRODUCT_NAME + ".lnk")
-    packaged = sys.executable if FROZEN_APP else ""
-    target = packaged or (STARTER if os.path.isfile(STARTER) else VENV_PYW)
-    arguments = "" if target in (packaged, STARTER) else os.path.join(BASE, "app_main.py")
+    target = STARTER if os.path.isfile(STARTER) else VENV_PYW
+    arguments = "" if target == STARTER else os.path.join(BASE, "app_main.py")
     icon_file = os.path.join(BASE, "assets", "icon.ico")
-    icon = icon_file if os.path.isfile(icon_file) else (packaged or VENV_PYW)
+    icon = icon_file if os.path.isfile(icon_file) else VENV_PYW
 
     def q(p):
         """PowerShell 单引号字符串；反斜杠必须保持原样，不能用 repr。"""
@@ -660,10 +584,6 @@ def ensure_shortcut():
 # --------------------------------------------------------------------------
 def launch():
     rule("启动")
-    if FROZEN_APP:
-        subprocess.Popen([sys.executable], cwd=BASE)
-        log("  已启动成品程序，窗口应该马上出来。")
-        return True
     if not os.path.isfile(VENV_PYW):
         log("  [X] 找不到 pythonw.exe，环境不完整。")
         return False
@@ -676,12 +596,10 @@ def health_check():
     rule("体检（不做任何改动）")
     items = []
 
-    if FROZEN_APP:
-        items.append(("成品运行环境", "OK（无需本机 Python）", True))
-    else:
-        v = py_version(VENV_PY) if os.path.isfile(VENV_PY) else None
-        items.append(("虚拟环境", "OK  Python %d.%d.%d" % v if v else "缺失", bool(v)))
-    items.append(("依赖包", "OK" if deps_ok() else "缺失", deps_ok()))
+    v = py_version(VENV_PY) if os.path.isfile(VENV_PY) else None
+    items.append(("虚拟环境", "OK  Python %d.%d.%d" % v if v else "缺失", bool(v)))
+    deps_ready = deps_ok()
+    items.append(("依赖包", "OK" if deps_ready else "缺失", deps_ready))
     media_ready, detail = media_tool_status()
     items.append(("FFmpeg / ffprobe", detail, media_ready))
     if has_nvidia():
@@ -690,9 +608,8 @@ def health_check():
     else:
         items.append(("GPU 运行库", "无 NVIDIA 显卡，走 CPU", True))
     selected_asr = selected_asr_model()
-    items.append(("语音模型·%s" % selected_asr,
-                  "OK" if model_ok(selected_asr) else "缺失",
-                  model_ok(selected_asr)))
+    asr_ready = model_ok(selected_asr)
+    items.append(("语音模型·%s" % selected_asr, "OK" if asr_ready else "缺失", asr_ready))
     items.append(("本地语言模型", "OK（字幕纠错可用）" if llm_ready()
                   else "未装（可选，字幕纠错用不了）", True))
     for name, state, ok in items:
@@ -727,29 +644,16 @@ def main():
     log("  装好之后，双击桌面上的「%s」即可。" % PRODUCT_NAME)
     log("  中途失败不要紧：再双击一次会从没做完的那步继续。")
 
-    # 成品 EXE 自己运行 installer.py 时，依赖已经在 _internal 中，不查找或
-    # 安装 Python，也不创建第二套 .venv。
-    if FROZEN_APP:
-        base_py = sys.executable
-        deps_ready = ensure_deps()
-    # 包自带运行时：直接用，不找本机 Python、不建环境、不联网
-    elif use_bundled_runtime():
-        base_py = os.path.join(BASE, "runtime", "python", "python.exe")
-        deps_ready = ensure_deps()
-    else:
-        base_py = ensure_base_python()
-        if not base_py:
-            return 1
-        if not ensure_venv(base_py):
-            return 1
-        deps_ready = ensure_deps()
-
-    if (not deps_ready and not FROZEN_APP and py_version(base_py)
-            and py_version(base_py)[:2] >= (3, 13)):
+    base_py = ensure_base_python()
+    if not base_py or not ensure_venv(base_py):
+        return 1
+    deps_ready = ensure_deps()
+    version = py_version(base_py) if not deps_ready else None
+    if version and version[:2] >= (3, 13):
         # 新版本 Python 偶尔有轮子还没跟上，退回 3.12 再试一次
         log()
         log("  当前 Python %d.%d 装依赖失败，改用 3.12 再试一次 …"
-            % (py_version(base_py)[0], py_version(base_py)[1]))
+            % version[:2])
         py312 = install_python_312()
         if py312:
             base_py = py312

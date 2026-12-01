@@ -1112,23 +1112,6 @@ def _ask_plan(llm, body, log):
     return None
 
 
-def _clamp_batch_delete(raw, start, end, duration):
-    """Keep a model batch from deleting material it was never shown."""
-    lower = max(0.0, min(float(start), float(duration)))
-    upper = max(lower, min(float(end), float(duration)))
-    result = []
-    for item in raw or []:
-        try:
-            left, right = float(item[0]), float(item[1])
-        except (TypeError, ValueError, IndexError):
-            continue
-        left = max(lower, min(left, upper))
-        right = max(lower, min(right, upper))
-        if right - left >= 0.2:
-            result.append((left, right))
-    return result
-
-
 def _canonical_event_id(value):
     match = re.fullmatch(r"\s*([UGug])(\d{1,8})\s*", str(value or ""))
     if not match:

@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 import make_release
+import release_policy
 
 
 class ReleaseBootstrapTests(unittest.TestCase):
@@ -51,9 +52,10 @@ class ReleaseBootstrapTests(unittest.TestCase):
                 self.assertEqual([], binary_members)
 
     def test_release_manifest_ships_one_click_pr_plugin_payload(self):
+        files = release_policy.inventory(make_release.BASE)["files"]
         for filename in ("安装并启动.bat", "安装到指定目录.bat", "启动SmartCut.bat",
                          "安装PR插件.bat", "install_pr_bridge.ps1"):
-            self.assertIn(filename, make_release.PLAIN)
+            self.assertIn(filename, files)
         for relative in (
             "brains/__init__.py",
             "brains/audio_brain.py",
@@ -63,15 +65,16 @@ class ReleaseBootstrapTests(unittest.TestCase):
             "docs/安装指南.md",
             "docs/Premiere插件.md",
         ):
-            self.assertIn(relative, make_release.REQUIRED_FILES)
+            self.assertIn(relative, files)
 
     def test_release_pins_runtime_and_excludes_retired_plugin_binary(self):
         root = Path(__file__).resolve().parent
-        self.assertIn("constraints-runtime.txt", make_release.PLAIN)
+        files = release_policy.inventory(root)["files"]
+        self.assertIn("constraints-runtime.txt", files)
         constraints = (root / "constraints-runtime.txt").read_text(encoding="utf-8")
         self.assertIn("faster-whisper==", constraints)
         self.assertIn("PySide6==", constraints)
-        self.assertFalse(any("/bin/" in f for f in make_release.INCLUDE))
+        self.assertFalse(any("/bin/" in f for f in files))
 
     def test_source_bootstrap_does_not_require_binary_manifest_completion(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -90,9 +93,13 @@ class ReleaseBootstrapTests(unittest.TestCase):
             }), encoding="utf-8")
 
             self.assertEqual([], make_release.publication_metadata_issues(base=temp))
-            binary_issues = make_release.publication_metadata_issues(
-                base=temp, with_app_bundle=True)
-            self.assertTrue(any("source-bootstrap" in issue for issue in binary_issues))
+
+    def test_unsupported_binary_build_options_are_rejected_by_cli(self):
+        for option in ("--with-models", "--with-bin", "--with-runtime", "--with-app-bundle"):
+            with self.subTest(option=option), contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit) as rejected:
+                make_release.main([option])
+            self.assertEqual(2, rejected.exception.code)
 
 
 if __name__ == "__main__":

@@ -34,13 +34,9 @@ function Test-PythonCommand {
 }
 
 function Find-Python {
-    foreach ($relative in @('.venv\Scripts\python.exe')) {
-        $candidate = Join-Path $root $relative
-        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
-            if (Test-PythonCommand -Exe $candidate) {
-                return @{ Exe = $candidate; Prefix = @() }
-            }
-        }
+    $candidate = Join-Path $root '.venv\Scripts\python.exe'
+    if ((Test-Path -LiteralPath $candidate -PathType Leaf) -and (Test-PythonCommand -Exe $candidate)) {
+        return @{ Exe = $candidate; Prefix = @() }
     }
     $launcher = Get-Command py -ErrorAction SilentlyContinue
     if ($launcher) {

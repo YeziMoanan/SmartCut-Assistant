@@ -211,7 +211,7 @@ class InstallationPathTests(unittest.TestCase):
                     assert Path(learn.cache_path('sample.mp4')).is_relative_to(home / 'cache_learn')
                     assert (home / 'cache_learn/cache_learn').is_dir()
                     name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
-                    assert Path(seam_continuity._ffmpeg_path()) == home / 'external-tools' / name
+                    assert Path(seam_continuity._ffmpeg_path()).samefile(home / 'external-tools' / name)
                     assert not list((home / '_internal').iterdir())
                     print('installed-config-values-ok')
                     """)

@@ -1456,33 +1456,6 @@ def judge_transitions(segments, src, data, conf, verbose=True):
 # --------------------------------------------------------------------------
 # 三、渲染
 # --------------------------------------------------------------------------
-_NVENC_CACHE = {}
-
-
-def _has_nvenc(ffmpeg):
-    """真的试编一小段。只看 -encoders 列表是不够的：
-    本机 ffmpeg 9.1 的 nvenc 要求驱动 610.00+，实际装的是 591.86，
-    列表里有、但一编就报错。所以必须实跑一次。"""
-    if ffmpeg in _NVENC_CACHE:
-        return _NVENC_CACHE[ffmpeg]
-    ok = False
-    try:
-        r = subprocess.run(
-            [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-             "-f", "lavfi", "-i", "color=black:s=256x144:d=0.2:r=30",
-             "-c:v", "h264_nvenc", "-f", "null", "-"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            creationflags=_NO_WIN)
-        ok = r.returncode == 0
-        if not ok:
-            msg = (r.stderr or "").strip().splitlines()
-            print("  GPU 编码不可用（%s），改用 libx264" % (msg[-1][:80] if msg else "未知原因"))
-    except Exception:  # noqa: BLE001
-        ok = False
-    _NVENC_CACHE[ffmpeg] = ok
-    return ok
-
-
 def probe_track_levels(src, seconds=12.0):
     """量每条音轨的电平，用来判断哪条是空的、哪条有用。
 

@@ -14,6 +14,7 @@ import unittest
 from unittest import mock
 
 import installer
+import release_policy
 import product_info
 
 
@@ -59,18 +60,34 @@ class ProductReleaseTests(unittest.TestCase):
             "README.md", "NOTICE.md", "THIRD_PARTY_NOTICES.md",
             "RELEASE_CHECKLIST.md", "docs/安装指南.md", "docs/Premiere插件.md",
             "docs/API模型.md", "docs/字幕与工程.md", "docs/故障排查.md",
-            "docs/开发与构建.md",
+            "docs/开发与构建.md", "docs/使用指南.md", "docs/功能清单.md",
         )
         for relative in required:
             self.assertTrue((ROOT / relative).is_file(), relative)
 
-        for relative in ("README.md", "NOTICE.md", "docs/开发与构建.md"):
+        for relative in ("README.md", "NOTICE.md", "docs/开发与构建.md",
+                         "docs/使用指南.md", "docs/功能清单.md"):
             text = (ROOT / relative).read_text(encoding="utf-8")
             for target in re.findall(r"\[[^]]+\]\(([^)#]+)(?:#[^)]+)?\)", text):
                 if re.match(r"^[a-z]+://", target, re.I):
                     continue
                 self.assertTrue((ROOT / relative).parent.joinpath(target).resolve().exists(),
                                 "%s -> %s" % (relative, target))
+
+        public_files = set(release_policy.inventory(ROOT)["files"])
+        for relative in ("README.md", "NOTICE.md", "docs/开发与构建.md",
+                         "docs/使用指南.md", "docs/功能清单.md"):
+            text = (ROOT / relative).read_text(encoding="utf-8")
+            for target in re.findall(r"\[[^]]+\]\(([^)#]+)(?:#[^)]+)?\)", text):
+                if re.match(r"^[a-z]+://", target, re.I):
+                    continue
+                path = (ROOT / relative).parent.joinpath(target).resolve()
+                member = path.relative_to(ROOT).as_posix()
+                self.assertTrue(path.exists(), "%s -> %s" % (relative, target))
+                self.assertTrue(
+                    member in public_files or any(
+                        item.startswith(member.rstrip("/") + "/") for item in public_files),
+                    "%s links to %s which is absent from the public release" % (relative, member))
 
     def test_ui_has_real_tutorial_and_subtitle_actions(self):
         import ast
@@ -196,22 +213,17 @@ class ProductReleaseTests(unittest.TestCase):
         self.assertEqual(product_info.VERSION, make_release.RELEASE_VERSION)
         clean_settings = json.loads(make_release.CLEAN_CONF["conf/settings.json"])
         self.assertEqual("large-v3", clean_settings["model"])
-        for relative in make_release.REQUIRED_FILES:
-            self.assertTrue((ROOT / relative).is_file(), relative)
-        for relative in (
-            "README.md", "NOTICE.md", "THIRD_PARTY_NOTICES.md",
+        files = set(release_policy.inventory(ROOT)["files"])
+        self.assertTrue(all((ROOT / name).is_file() for name in files))
+        required = {
+            "README.md", "NOTICE.md", "THIRD_PARTY_NOTICES.md", "LICENSE",
             "RELEASE_CHECKLIST.md", "RELEASE_NOTES.md", "CHANGELOG.md", "CONTRIBUTING.md",
-            "CODE_OF_CONDUCT.md", "SECURITY.md", "OPEN_SOURCE_DECISIONS.md",
-            "requirements.txt", "setup_windows.ps1",
-        ):
-            self.assertIn(relative, make_release.INCLUDE)
-        # Once the owners choose a project license, the same release script
-        # must ship it automatically without another packaging change.
-        self.assertIn("LICENSE", make_release.PLAIN)
-        self.assertIn("SBOM.cdx.json", make_release.PLAIN)
-        self.assertIn("requirements.lock", make_release.PLAIN)
-        self.assertIn("build_tools/generate_compliance.py",
-                      make_release.REQUIRED_FILES)
+            "CODE_OF_CONDUCT.md", "SECURITY.md", "OPEN_SOURCE_DECISIONS.md", "requirements.txt",
+            "requirements.lock", "SBOM.cdx.json", "LICENSES/manifest.json", "setup_windows.ps1",
+            "build_tools/generate_compliance.py", "constraints-runtime.txt", "启动SmartCut.bat",
+        }
+        self.assertFalse(required - files, sorted(required - files))
+        public_kb = tuple(sorted(name.removeprefix("kb/") for name in files if name.startswith("kb/")))
         self.assertEqual(
             tuple("%02d_%s.txt" % item for item in (
                 (1, "模组名"), (2, "机器设备"), (3, "材料化学"),
@@ -219,18 +231,18 @@ class ProductReleaseTests(unittest.TestCase):
                 (7, "单位与符号"), (8, "物理工程"),
                 (9, "电学与电子"), (10, "计算机与信息"),
             )),
-            make_release.PUBLIC_KB_FILES,
+            public_kb,
         )
         for private in ("mods_terms.json", "mods_hint.txt", "术语_全量.txt",
                         "术语_键值.json", "术语_统计.txt"):
-            self.assertNotIn(private, make_release.PUBLIC_KB_FILES)
+            self.assertNotIn(private, public_kb)
         for private in ("conf/settings.json", "conf/llm.json"):
-            self.assertNotIn(private, make_release.CONF_COPY)
+            self.assertNotIn(private, files)
         for required_runtime in (
             "conf/editor_model.json", "conf/decision.json", "conf/coords_matrix.json",
             "conf/spec_manifest.json", "conf/asr_terms.txt", "conf/subtitle_styles.json",
         ):
-            self.assertIn(required_runtime, make_release.CONF_COPY)
+            self.assertIn(required_runtime, files)
 
     def test_public_release_gates_require_legal_metadata(self):
         import make_release
@@ -260,14 +272,6 @@ class ProductReleaseTests(unittest.TestCase):
                 encoding="utf-8")
             self.assertEqual(
                 [], make_release.publication_metadata_issues(base=temp))
-            model_issues = make_release.publication_metadata_issues(
-                base=temp, with_models=True)
-            self.assertTrue(any("source-bootstrap" in issue
-                                for issue in model_issues))
-            bin_issues = make_release.publication_metadata_issues(
-                base=temp, with_bin=True)
-            self.assertTrue(any("source-bootstrap" in issue
-                                for issue in bin_issues))
 
     def test_release_privacy_scan_blocks_private_paths_and_real_keys(self):
         import make_release
@@ -283,29 +287,20 @@ class ProductReleaseTests(unittest.TestCase):
             "docs/example.md")
         self.assertEqual([], safe)
 
-    def test_failed_release_artifacts_are_quarantined(self):
+    def test_failed_verification_preserves_previous_release_and_removes_stage(self):
         import make_release
         with tempfile.TemporaryDirectory() as temp:
             dist = Path(temp)
-            stage = dist / make_release.NAME
-            stage.mkdir()
-            (stage / "partial.txt").write_text("partial", encoding="utf-8")
-            archive = dist / ("SmartCutAssistant_v%s.zip" % product_info.VERSION)
+            archive = dist / ("%s_v%s.zip" % (make_release.NAME, product_info.VERSION))
             checksum = Path(str(archive) + ".sha256")
-            archive.write_bytes(b"old")
-            checksum.write_text("old", encoding="ascii")
-            blocked = make_release.quarantine_release_artifacts({
-                "stage": str(stage), "zip": str(archive),
-                "sha256": str(checksum),
-            }, reason="test", dist=str(dist))
-            self.assertIsNotNone(blocked)
-            self.assertFalse(stage.exists())
-            self.assertFalse(archive.exists())
-            self.assertFalse(checksum.exists())
-            moved = Path(blocked)
-            self.assertTrue((moved / make_release.NAME / "partial.txt").is_file())
-            self.assertTrue((moved / archive.name).is_file())
-            self.assertTrue((moved / checksum.name).is_file())
+            archive.write_bytes(b"previous archive")
+            checksum.write_bytes(b"previous digest")
+            with mock.patch.object(make_release, "package_contents", return_value={"example": b"new"}), \
+                    mock.patch.object(make_release, "verify_archive", side_effect=ValueError("bad ZIP")):
+                self.assertEqual(4, make_release.main(["--output", temp]))
+            self.assertEqual(b"previous archive", archive.read_bytes())
+            self.assertEqual(b"previous digest", checksum.read_bytes())
+            self.assertEqual({archive, checksum}, set(dist.iterdir()))
 
     def test_release_writes_verifiable_sha256_sidecar(self):
         import hashlib

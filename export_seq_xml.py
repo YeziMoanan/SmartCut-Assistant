@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import subprocess
 import sys
 import urllib.parse
@@ -81,13 +80,6 @@ def load_cuts():
         return [[float(a), float(b)] for a, b in (data.get("ranges") or [])]
     except (OSError, ValueError, TypeError):
         return []
-
-
-def _overlaps(start, end, cuts):
-    for a, b in cuts:
-        if min(end, b) - max(start, a) > 0.05:
-            return True
-    return False
 
 
 def split_clip(clip, cuts):

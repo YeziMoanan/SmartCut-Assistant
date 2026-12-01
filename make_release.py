@@ -6,10 +6,8 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import sys
 import tempfile
-import time
 import zipfile
 
 import product_info
@@ -19,54 +17,6 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 DIST = os.path.join(BASE, "dist")
 NAME = product_info.PRODUCT_ID
 RELEASE_VERSION = product_info.VERSION
-
-PLAIN = [
-    "安装并启动.bat", "安装到指定目录.bat", "启动SmartCut.bat", "启动（排错用）.bat",
-    "安装PR插件.bat", "install_pr_bridge.ps1",
-    "使用说明.txt", "使用说明-简易版.txt",
-    "README.md", "NOTICE.md", "THIRD_PARTY_NOTICES.md",
-    "RELEASE_CHECKLIST.md", "RELEASE_NOTES.md", "CHANGELOG.md", "CONTRIBUTING.md",
-    "CODE_OF_CONDUCT.md", "SECURITY.md", "OPEN_SOURCE_DECISIONS.md",
-    "requirements.txt", "constraints-runtime.txt", "requirements.lock", "requirements-dev.txt",
-    "setup_windows.ps1", "LICENSE", "SBOM.cdx.json",
-]
-
-REQUIRED_FILES = (
-    "README.md", "NOTICE.md", "THIRD_PARTY_NOTICES.md",
-    "RELEASE_CHECKLIST.md", "RELEASE_NOTES.md", "CHANGELOG.md", "CONTRIBUTING.md",
-    "CODE_OF_CONDUCT.md", "SECURITY.md", "OPEN_SOURCE_DECISIONS.md",
-    "requirements.txt", "constraints-runtime.txt", "requirements.lock", "setup_windows.ps1", "启动SmartCut.bat",
-    "SBOM.cdx.json", "LICENSES/manifest.json",
-    "install_pr_bridge.ps1", "pr_bridge/CSXS/manifest.xml",
-    "pr_bridge/js/main.js", "pr_bridge/jsx/host.jsx",
-    "docs/安装指南.md", "docs/Premiere插件.md",
-    "build_tools/generate_compliance.py", "brains/__init__.py", "brains/audio_brain.py",
-)
-
-PUBLIC_KB_FILES = tuple("%02d_%s.txt" % item for item in (
-    (1, "模组名"), (2, "机器设备"), (3, "材料化学"),
-    (4, "游戏机制"), (5, "口头语"), (6, "化学元素"),
-    (7, "单位与符号"), (8, "物理工程"),
-    (9, "电学与电子"), (10, "计算机与信息"),
-))
-
-
-INCLUDE = policy.inventory(BASE)["files"]
-
-
-def normalize_windows_batch(path):
-    """Write a CMD launcher as UTF-8 without BOM and with CRLF lines.
-
-    Older Windows command processors can treat a UTF-8 BOM as part of the
-    first command, and LF-only batch files can then be tokenized incorrectly.
-    Release staging normalizes every launcher instead of depending on the
-    developer's Git checkout settings.
-    """
-    with open(path, "rb") as handle:
-        raw = handle.read()
-    text = raw.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
-    with open(path, "wb") as handle:
-        handle.write(text.replace("\n", "\r\n").encode("utf-8"))
 
 # 打包时写一份「干净的默认配置」，不要把本机的导出路径带给别人
 CLEAN_CONF = {
@@ -92,12 +42,8 @@ CLEAN_CONF = {
                      '  "fade_in": "1.5",\n  "fade_out": "4.0",\n'
                      '  "seed": ""\n}\n',
 }
-CONF_COPY = [
-    "conf/subtitle_style.json", "conf/subtitle_styles.json",
-    "conf/autocut.json", "conf/terms.txt", "conf/asr_terms.txt",
-    "conf/cut_value.json", "conf/decision.json", "conf/spec_manifest.json",
-    "conf/coords_matrix.json", "conf/coords.json", "conf/editor_model.json",
-]
+
+
 def _json_file(path):
     try:
         with open(path, encoding="utf-8") as handle:
@@ -106,8 +52,7 @@ def _json_file(path):
         return None
 
 
-def publication_metadata_issues(base=BASE, with_models=False, with_bin=False,
-                                with_app_bundle=False, with_runtime=False):
+def publication_metadata_issues(base=BASE):
     """Return release-blocking legal/provenance metadata problems."""
     root = os.path.abspath(base)
     issues = []
@@ -139,8 +84,6 @@ def publication_metadata_issues(base=BASE, with_models=False, with_bin=False,
     manifest = _json_file(os.path.join(root, "LICENSES", "manifest.json"))
     if not (isinstance(manifest, dict) and manifest.get("components")):
         issues.append("LICENSES/manifest.json 缺失或没有组件清单")
-    if any((with_bin, with_models, with_app_bundle, with_runtime)):
-        issues.append("仅支持 source-bootstrap；禁止分发任何离线二进制或模型选项")
     return issues
 
 
@@ -203,30 +146,6 @@ def write_sha256(path):
     return output
 
 
-def quarantine_release_artifacts(artifacts, reason="failed", dist=DIST):
-    """Move partial/failed release outputs into one recoverable directory."""
-    existing = [os.path.abspath(path) for path in (artifacts or {}).values()
-                if path and os.path.exists(path)]
-    if not existing:
-        return None
-    safe_reason = re.sub(r"[^0-9A-Za-z_-]+", "-", str(reason or "failed")).strip("-")
-    stamp = time.strftime("%Y%m%d_%H%M%S")
-    blocked = os.path.join(os.path.abspath(dist),
-                           "_发布隔离_%s_%s" % (stamp, safe_reason or "failed"))
-    suffix = 1
-    base_blocked = blocked
-    while os.path.exists(blocked):
-        suffix += 1
-        blocked = base_blocked + "_%d" % suffix
-    os.makedirs(blocked, exist_ok=False)
-    for path in existing:
-        shutil.move(path, os.path.join(blocked, os.path.basename(path)))
-    with open(os.path.join(blocked, "隔离原因.txt"), "w", encoding="utf-8") as handle:
-        handle.write(str(reason or "failed") + "\n")
-    return blocked
-
-
-
 def version_text():
     return "SmartCut 智能剪辑助手\n版本：%s\n入口：app_main.py\n" % RELEASE_VERSION
 
@@ -238,7 +157,7 @@ def canonical_bytes(name, data):
     data = data.replace(b"\r\n", b"\n")
     if name.lower().endswith((".bat", ".cmd", ".ps1")):
         if name.lower().endswith((".bat", ".cmd")):
-            data = data.removeprefix(b"\xef\xbb\xbf")
+            data = data.removeprefix(b"\xef\xbb\xbf").replace(b"\r", b"\n")
         data = data.replace(b"\n", b"\r\n")
     return data
 

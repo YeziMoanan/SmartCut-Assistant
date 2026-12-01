@@ -29,7 +29,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 
 from product_info import (FULL_FEATURE_DESIGNER_URL, ORIGINAL_CREATOR_URL,
                           PRODUCT_NAME, VERSION, credits_plain_text)
@@ -122,23 +121,17 @@ def run_setup(target, extra_args=None, progress=log):
     if not os.path.isfile(inst):
         progress("  [X] 目标目录里没有 installer.py，复制不完整")
         return False
-    if bool(getattr(sys, "frozen", False)):
-        args = [sys.executable, "--run-script", inst, "--no-launch"]
-    else:
-        args = [sys.executable, inst, "--no-launch"]
+    args = [sys.executable, inst, "--no-launch"]
     args += list(extra_args or [])
     progress("  开始建环境、装依赖（首次约 3~10 分钟，需要联网）…")
     proc = subprocess.Popen(args, cwd=target, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True,
                             encoding="utf-8", errors="replace",
                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    tail = []
     for line in proc.stdout:
         line = line.rstrip()
         if line:
             progress("  " + line)
-            tail.append(line)
-            tail = tail[-40:]
     rc = proc.wait()
     if rc != 0:
         progress("  [X] 安装脚本退出码 %d" % rc)

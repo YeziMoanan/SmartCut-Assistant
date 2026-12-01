@@ -1,15 +1,12 @@
 # -*- coding: utf-8 -*-
-"""设置窗口 v2（按设计稿：左边导航 + 右边内容）。
-
-分类：输出目录 / 剪辑 / 字幕 / 背景音乐 / 识别与模型 / 训练
-读写沿用 cards_ui 的 load_settings / save_settings，键名不变，旧配置直接兼容。
-"""
+"""桌面设置：左侧选页，只把用户更改的字段写回配置。"""
 from __future__ import annotations
 
 import os
 import state_store
 
-from PySide6.QtCore import QObject, QRunnable, QThreadPool, Qt, Signal
+from PySide6.QtCore import QObject, QRunnable, QThreadPool, Qt, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel,
     QDoubleSpinBox, QLineEdit, QListWidget, QMessageBox, QPushButton, QSpinBox,
@@ -19,6 +16,8 @@ from PySide6.QtWidgets import (
 import ui_theme
 from product_info import PRODUCT_NAME
 from ui_widgets import Panel
+
+FFMPEG_DOWNLOAD_PAGE = "https://ffmpeg.org/download.html"
 
 CATS = [("输出目录", "每段 / 合并 / 智能剪辑各存哪儿"),
         ("剪辑", "保留比例、去重、跳过导演"),
@@ -258,10 +257,25 @@ class SettingsDialogV2(QDialog):
         self.media_report.setWordWrap(True)
         self.media_report.setTextFormat(Qt.PlainText)
         self.media_report.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        lay.addWidget(self.probe_media)
+        actions = QHBoxLayout()
+        download = QPushButton("打开 FFmpeg 官网下载页")
+        download.setToolTip(FFMPEG_DOWNLOAD_PAGE)
+        download.clicked.connect(self._open_ffmpeg_download_page)
+        actions.addWidget(download)
+        actions.addWidget(self.probe_media)
+        actions.addStretch()
+        lay.addLayout(actions)
+        hint = QLabel("需要工具时，在官网选择 Windows 构建并自行下载、解压。"
+                      "然后在上方选择含 ffmpeg.exe 和 ffprobe.exe 的目录，重新检测并保存。")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
         lay.addWidget(self.media_report)
         lay.addStretch(1)
         return page
+
+    def _open_ffmpeg_download_page(self):
+        if not QDesktopServices.openUrl(QUrl(FFMPEG_DOWNLOAD_PAGE)):
+            self.media_report.setText("未能打开默认浏览器，请复制此地址访问：" + FFMPEG_DOWNLOAD_PAGE)
 
     def _inspect_media(self):
         self.probe_media.setEnabled(False)
@@ -388,6 +402,9 @@ class SettingsDialogV2(QDialog):
         self.bgm_level.setValue(level)
         lay.addWidget(_row("音量", self.bgm_level,
                            "数值越小越轻；默认 -22 dB"))
+        self.bgm_even = QCheckBox("按响度拉齐（不同曲子听起来一样响）")
+        self.bgm_even.setChecked(str(bc.get("loudness_norm", "1")).lower() in ("1", "true"))
+        lay.addWidget(self.bgm_even)
         switch_tip = QLabel("换曲：每 1～3 分钟随机一次，优先选在章节、话题切换或停顿处。")
         switch_tip.setStyleSheet("color:#7d7d7d;font-size:11px;")
         switch_tip.setWordWrap(True)
@@ -820,7 +837,8 @@ class SettingsDialogV2(QDialog):
 
     def _bgm_values(self):
         return {"folder": self.bgm_folder_edit.text().strip(),
-                "level_db": "%.0f" % self.bgm_level.value()}
+                "level_db": "%.0f" % self.bgm_level.value(),
+                "loudness_norm": "1" if self.bgm_even.isChecked() else "0"}
 
     def accept(self):
         import ai_api_settings

@@ -9,7 +9,7 @@
   · 读索引：autocut.load_index
   · 导出：export.export_single / export.export_merged
   · 一条龙剪辑：autopilot.run_one
-  · 设置/字幕/音轨/关于对话框：复用 cards_ui 里已有的
+  · 设置：ui_settings；音轨：ui_dialogs；字幕与关于：cards_ui
 """
 from __future__ import annotations
 
@@ -404,7 +404,8 @@ class MainWindow(QWidget):
     def _menu_help(self, m: QMenu):
         m.addAction("安装指南", lambda: self._open_doc(os.path.join("docs", "安装指南.md")))
         m.addAction("环境自检", self._run_selfcheck)
-        m.addAction("教程 / 快速开始", lambda: self._open_doc("README.md"))
+        m.addAction("使用指南", lambda: self._open_doc(os.path.join("docs", "使用指南.md")))
+        m.addAction("功能清单", lambda: self._open_doc(os.path.join("docs", "功能清单.md")))
         m.addAction("Premiere 插件教程",
                     lambda: self._open_doc(os.path.join("docs", "Premiere插件.md")))
         m.addAction("API 模型配置",
@@ -1774,12 +1775,8 @@ class MainWindow(QWidget):
             import ui_settings
             ui_settings.SettingsDialogV2(self).exec()
         except Exception as exc:  # noqa: BLE001
-            try:
-                import cards_ui
-                cards_ui.SettingsDialog(self).exec()
-            except Exception:  # noqa: BLE001
-                self.notice.show_bar("设置打不开：%s" % exc, "", "error")
-                return
+            self.notice.show_bar("设置打不开：%s" % exc, "", "error")
+            return
         self._load_settings_into_ui()
 
     def _on_bgm_volume_changed(self, value):
@@ -1802,12 +1799,8 @@ class MainWindow(QWidget):
             dlg = ui_settings.SettingsDialogV2(self, initial_page=3)
             dlg.exec()
         except Exception as exc:  # noqa: BLE001
-            try:
-                import cards_ui
-                cards_ui.SettingsDialog(self).exec()
-            except Exception:  # noqa: BLE001
-                self.notice.show_bar("BGM 设置打不开：%s" % exc, "", "error")
-                return
+            self.notice.show_bar("BGM 设置打不开：%s" % exc, "", "error")
+            return
         self._load_settings_into_ui()
 
     def open_subtitles(self):
@@ -2026,14 +2019,8 @@ class MainWindow(QWidget):
         super().closeEvent(ev)
 
     def _open_doc(self, name):
-        p = os.path.join(_home(), name)
-        if not os.path.isfile(p):
-            QMessageBox.information(self, "找不到教程", "文档不存在：%s" % p)
-            return
-        try:
-            os.startfile(p)
-        except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(self, "打不开教程", "%s\n%s" % (p, exc))
+        from ui_dialogs import show_help
+        show_help(self, name)
 
 
 # ---------------------------------------------------------------- 工具函数

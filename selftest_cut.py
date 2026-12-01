@@ -1472,65 +1472,56 @@ def t_edit_mode_pipeline():
 # 6. 界面
 # --------------------------------------------------------------------------
 def t_ui():
+    """设置检查只在独立配置目录读写。"""
+    from pathlib import Path
+    from unittest import mock
+
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication
-    import cards_ui
-    import bgm
-    app = QApplication.instance() or QApplication([])
     from ui_main import MainWindow
-    win = MainWindow()
-    dlg = cards_ui.SettingsDialog()
+    from ui_settings import SettingsDialogV2
 
-    sp = cards_ui.SETTINGS_PATH
-    bp = os.path.join(BASE, "conf", "bgm.json")
-    sb = open(sp, "rb").read() if os.path.isfile(sp) else None
-    bb = open(bp, "rb").read() if os.path.isfile(bp) else None
-    try:
-        # 1) 真曲库：配置里的目录存在时，计数必须算出来
-        fol = str(bgm.load_conf().get("folder", "") or "")
-        n_real = dlg.bgmn_lb.text()
-        if os.path.isdir(fol) and bgm.list_tracks(fol):
-            if "首" not in n_real:
-                return False, "曲库计数没算出来：%r" % n_real
-
-        # 2) 换一个目录 → 保存 → conf/bgm.json 里真的改掉
-        newdir = os.path.join(BASE, "conf")
-        dlg.bgmdir_edit.setText(newdir)
-        before = json.loads(sb.decode("utf-8")) if sb else {}
-        dlg._save()
-        after = json.load(open(sp, encoding="utf-8"))
-        lost = [k for k in before if k not in after]
-        if lost:
-            return False, "保存丢了配置项：%s" % lost
-        if "bgm" not in after:
-            return False, "没写入 bgm 开关"
-        got = json.load(open(bp, encoding="utf-8"))
-        if os.path.normcase(got.get("folder", "")) != os.path.normcase(newdir):
-            return False, "曲库目录没写进 bgm.json：%r" % got.get("folder")
-        # 音量控件要能写进 bgm.json（默认 -22，不闪避）
-        dlg.bgmvol.setValue(-25.0)
-        dlg._save()
-        got = json.load(open(bp, encoding="utf-8"))
-        if str(got.get("level_db")) != "-25":
-            return False, "BGM 音量没写进 bgm.json：%r" % got.get("level_db")
-        if str(got.get("duck_db")) != "0":
-            return False, "闪避应该保持 0，实际 %r" % got.get("duck_db")
-        # 音量均衡开关也要能存
-        dlg.bgmeven_chk.setChecked(False)
-        dlg._save()
-        got = json.load(open(bp, encoding="utf-8"))
-        if str(got.get("loudness_norm")) != "0":
-            return False, "音量拉齐开关没写进 bgm.json：%r" % got.get("loudness_norm")
-        n_all = dlg.bgmn_lb.text()
-    finally:
-        if sb:
-            open(sp, "wb").write(sb)
-        if bb:
-            open(bp, "wb").write(bb)
-        win.close()
-        dlg.close()
-    return True, ("主窗口/设置窗口正常；真曲库计数=%s；换目录能存、保存不丢配置"
-                  % (n_real or n_all))
+    app = QApplication.instance() or QApplication([])
+    with tempfile.TemporaryDirectory() as home, \
+            mock.patch.dict(os.environ, {"SMARTCUT_HOME": home}):
+        conf = Path(home) / "conf"
+        conf.mkdir()
+        settings = conf / "settings.json"
+        music = conf / "bgm.json"
+        settings.write_text(
+            json.dumps({"bgm": "0", "user-key": "keep"}), encoding="utf-8")
+        music.write_text(
+            json.dumps({"duck_db": "0", "folder": "", "level_db": "-22",
+                        "loudness_norm": "1"}), encoding="utf-8")
+        folder = Path(home) / "music"
+        folder.mkdir()
+        (folder / "track.mp3").touch()
+        win = MainWindow(start_services=False)
+        dlg = SettingsDialogV2(win, initial_page=3)
+        try:
+            if dlg._w_bgm.isChecked() or not dlg.bgm_even.isChecked():
+                return False, "未载入已保存的配乐与响度设置"
+            dlg.bgm_folder_edit.setText(str(folder))
+            if dlg.bgm_count_label.text() != "1 首":
+                return False, "曲库计数未更新：" + dlg.bgm_count_label.text()
+            dlg._w_bgm.setChecked(True)
+            dlg.bgm_level.setValue(-25.0)
+            dlg.bgm_even.setChecked(False)
+            dlg.accept()
+            saved = json.loads(settings.read_text(encoding="utf-8"))
+            if saved.get("bgm") != "1" or saved.get("user-key") != "keep":
+                return False, "配乐开关未保存，或其他设置丢失"
+            got = json.loads(music.read_text(encoding="utf-8"))
+            expected = {
+                "folder": str(folder), "level_db": "-25",
+                "loudness_norm": "0", "duck_db": "0"}
+            if any(got.get(key) != value for key, value in expected.items()):
+                return False, "BGM 配置不符：%r" % got
+        finally:
+            dlg.close()
+            win.close()
+            app.processEvents()
+    return True, "主窗口与设置可加载，配乐开关、曲库、响度和原有配置均得到保留"
 
 
 def t_single_instance_guard():
@@ -1653,7 +1644,6 @@ def t_ui_v2_settings_bgm():
     """新版设置必须能编辑并保存独立的 BGM 配置。"""
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication
-    import cards_ui
     import ui_settings
 
     app = QApplication.instance() or QApplication([])
@@ -1673,13 +1663,9 @@ def t_ui_v2_settings_bgm():
                   fh, ensure_ascii=False)
 
     old_home = ui_settings._home
-    old_load = cards_ui.load_settings
-    old_save = cards_ui.save_settings
     dlg = None
     try:
         ui_settings._home = lambda: root
-        cards_ui.load_settings = lambda: {"model": "large-v3-turbo"}
-        cards_ui.save_settings = lambda *_a, **_kw: None
         dlg = ui_settings.SettingsDialogV2(initial_page=3)
         if dlg.nav.currentRow() != 3 or dlg.stack.currentIndex() != 3:
             return False, "快捷入口没有定位到背景音乐页"
@@ -1709,8 +1695,6 @@ def t_ui_v2_settings_bgm():
         if dlg is not None:
             dlg.close()
         ui_settings._home = old_home
-        cards_ui.load_settings = old_load
-        cards_ui.save_settings = old_save
         shutil.rmtree(root, ignore_errors=True)
     return True, "曲库路径/递归计数/音量可编辑保存，其他 BGM 参数保留"
 
@@ -1763,8 +1747,6 @@ def t_queue_start_defaults_to_analysis_and_switches_to_auto():
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication
     import autopilot
-    import cards_ui
-    import ui_main
     import ui_queue
     import ui_queuepanel
 
@@ -1781,8 +1763,6 @@ def t_queue_start_defaults_to_analysis_and_switches_to_auto():
     old_index = ix.index_video
     old_run = autopilot.run_one
     old_runner = ui_queuepanel._PlainRunner
-    old_load = cards_ui.load_settings
-    old_save = cards_ui.save_settings
     panel = None
     dialog = None
     try:
@@ -1821,12 +1801,9 @@ def t_queue_start_defaults_to_analysis_and_switches_to_auto():
              "level_custom": False, "out_dir": "", "tracks": None},
             {"path": custom, "status": "done", "pct": 1.0, "msg": "",
              "out": "", "dur": 1.0, "level": "light",
-             "level_custom": True, "out_dir": "", "tracks": None},
+             "level_custom": True, "keep_ratio_custom": True, "keep_ratio": 0.90,
+             "out_dir": "", "tracks": None},
         ]
-        saved = {}
-        cards_ui.load_settings = lambda: {"cut_level": "light", "custom_key": "keep"}
-        cards_ui.save_settings = lambda cfg: saved.update(cfg)
-        fake_main = type("_FakeMain", (), {"queue_panel": panel})()
         panel.set_main_keep_ratio(0.45)
         if panel.cb_auto_workflow.isChecked():
             return False, "全自动出片没有默认关闭"
@@ -1870,8 +1847,6 @@ def t_queue_start_defaults_to_analysis_and_switches_to_auto():
         ix.index_video = old_index
         autopilot.run_one = old_run
         ui_queuepanel._PlainRunner = old_runner
-        cards_ui.load_settings = old_load
-        cards_ui.save_settings = old_save
         if dialog is not None:
             dialog.close()
         if panel is not None:
