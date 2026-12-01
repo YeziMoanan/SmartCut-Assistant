@@ -162,8 +162,8 @@ def _remember_frame_evidence(key, value):
 
 
 def _ffmpeg():
-    path = os.path.join(BASE, "bin", "ffmpeg.exe")
-    return path if os.path.isfile(path) else "ffmpeg"
+    from media_tools import resolve_tools
+    return resolve_tools().ffmpeg
 
 
 def _frame_at(src, seconds, out):
@@ -1741,8 +1741,9 @@ def editor_by_model(runtime, ctx):
             speech_tracks = list(chooser(data, selected_tracks) or [])
         except Exception:  # noqa: BLE001
             speech_tracks = []
-    opening_track = int((speech_tracks or selected_tracks or
-                         [data.get("audio_stream_used") or 0])[0])
+    import audio_selection
+    opening_track = (speech_tracks or selected_tracks
+                     or audio_selection.normalized(data.get("audio_stream_used")) or (0,))[0]
     keep = _enforce_opening(
         keep, units, runtime.log, data=data, src=runtime.src,
         track=opening_track)

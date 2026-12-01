@@ -48,12 +48,11 @@ import media_identity                   # noqa: E402
 import workflow_engine                  # noqa: E402
 
 
-class DirectorReviewFailed(RuntimeError):
-    """The director retained unresolved evidence-backed review findings."""
-
-
-class RenderedOutputReviewFailed(DirectorReviewFailed):
-    """The actual rendered media failed the delivery review gate."""
+from workflow_delivery import (DeliveryStages, DirectorReviewFailed,
+                               RenderedOutputReviewFailed, _atomic_write_json, delivered_files_present)
+from workflow_editorial import EditorialStages
+import audio_selection
+from workflow_request import EditRequest
 
 
 def _out_dir(src: str) -> str:
@@ -64,28 +63,6 @@ def _out_dir(src: str) -> str:
                 d = os.path.join(base, "成片")
             return d
     return os.path.join(os.path.dirname(src), "导出")
-
-
-def _atomic_write_json(path, payload):
-    """Durably replace a JSON report without exposing a partial file."""
-    target = os.path.abspath(os.fspath(path))
-    directory = os.path.dirname(target)
-    os.makedirs(directory, exist_ok=True)
-    temporary = os.path.join(
-        directory, ".%s.%s.tmp" % (os.path.basename(target), uuid.uuid4().hex))
-    try:
-        with open(temporary, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, ensure_ascii=False, indent=2)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, target)
-    finally:
-        try:
-            if os.path.exists(temporary):
-                os.remove(temporary)
-        except OSError:
-            pass
-    return target
 
 
 class _RecordingMemory:
@@ -108,20 +85,14 @@ def _new_task_id(src):
 
 def _run_signature(src, index_dir, mode, level, tracks, use_bgm,
                    burn_subs, loudness_norm, workflow, model_editor=False,
-                   keep_ratio=None):
+                   keep_ratio=None, analysis_tracks=audio_selection.FOLLOW_OUTPUT, output_dir=None):
     """Fingerprint every user choice that can invalidate a resumed stage."""
     import cut_strength
     keep_ratio = cut_strength.normalize_ratio(
         keep_ratio, fallback=cut_strength.LEGACY_KEEP_RATIO.get(level))
-    normalized_tracks = None
-    if tracks is not None:
-        values = tracks if isinstance(tracks, (list, tuple, set)) else [tracks]
-        normalized_tracks = []
-        for value in values:
-            try:
-                normalized_tracks.append(int(value))
-            except (TypeError, ValueError):
-                normalized_tracks.append(str(value))
+    normalized_tracks = audio_selection.normalized(tracks)
+    analysis_tracks = (normalized_tracks if analysis_tracks is audio_selection.FOLLOW_OUTPUT
+                       else audio_selection.normalized(analysis_tracks))
     try:
         source_identity = media_identity.source_identity(src)
     except (OSError, TypeError, ValueError):
@@ -135,8 +106,9 @@ def _run_signature(src, index_dir, mode, level, tracks, use_bgm,
         "source": os.path.abspath(src),
         "source_identity": source_identity,
         "index_dir": os.path.abspath(index_dir) if index_dir else None,
+        "output_dir": os.path.normcase(os.path.abspath(output_dir)) if output_dir else None,
         "mode": str(mode), "level": str(level),
-        "tracks": normalized_tracks, "use_bgm": bool(use_bgm),
+        "tracks": normalized_tracks, "analysis_tracks": analysis_tracks, "use_bgm": bool(use_bgm),
         "burn_subs": bool(burn_subs),
         "loudness_norm": None if loudness_norm is None else bool(loudness_norm),
         "workflow": str(workflow), "artifact_versions": _WorkflowRun.ARTIFACTS,
@@ -150,18 +122,19 @@ def _run_signature(src, index_dir, mode, level, tracks, use_bgm,
     return hashlib.sha256(encoded).hexdigest()
 
 
-class _WorkflowRun:
+class _WorkflowRun(EditorialStages, DeliveryStages):
     ARTIFACTS = {
         "analyze": "INDEX-V2", "writer": "SCRIPT-V2", "editor": "CUT-V3",
         "boundary": "BOUNDARY-V2", "director": "REVIEW-V4",
-        "transition": "TRANSITION-V3", "renderer": "RENDER-V3",
-        "finalize": "FINAL-V2",
+        "transition": "TRANSITION-V3", "renderer": "RENDER-V4",
+        "finalize": "FINAL-V3",
     }
 
     def __init__(self, src, level, use_bgm, index_dir, on_log,
                  force_reindex, tracks, output_dir, burn_subs,
                  loudness_norm, should_cancel, mode, task_id, memory=None,
-                 on_progress=None, model_editor=False, keep_ratio=None):
+                 on_progress=None, model_editor=False, keep_ratio=None,
+                 analysis_tracks=audio_selection.FOLLOW_OUTPUT):
         self.src = os.path.abspath(src)
         self.level = level
         self.keep_ratio = keep_ratio
@@ -174,6 +147,7 @@ class _WorkflowRun:
         self.use_bgm = bool(use_bgm)
         self.force_reindex = bool(force_reindex)
         self.tracks = tracks
+        self.analysis_tracks = tracks if analysis_tracks is audio_selection.FOLLOW_OUTPUT else analysis_tracks
         self.burn_subs = bool(burn_subs)
         self.loudness_norm = loudness_norm
         self.should_cancel = should_cancel
@@ -2121,215 +2095,6 @@ class _WorkflowRun:
         rows.append(message)
         self.log("   " + message)
 
-    def analyze(self, ctx):
-        t0 = time.time()
-        ctx.cancel_check()
-        index_json = os.path.join(self.idx, "index.json")
-        freshness = None
-        rebuild = bool(self.force_reindex or not os.path.isfile(index_json))
-        if not rebuild:
-            freshness = indexer.index_freshness(
-                index_json, self.src, index_path=index_json)
-            rebuild = not bool(freshness.get("reusable"))
-            if rebuild:
-                self.log("① 素材分析员：旧索引已失效（%s），自动重建…"
-                         % freshness.get("reason", "素材身份不匹配"))
-        if rebuild:
-            self.log("① 素材分析员：抽帧、语音识别、中立切片和标签…")
-            try:
-                import winproc
-                proc = winproc.run_hidden(
-                    winproc.script_cmd(os.path.join(BASE, "index.py"),
-                                       [self.src, "--out", self.idx, "--step", "2"]),
-                    capture_output=True, text=True, encoding="utf-8",
-                    errors="replace", cwd=BASE)
-            except Exception:
-                script = os.path.join(BASE, "index.py")
-                command = ([sys.executable, "--run-script", script, self.src,
-                            "--out", self.idx, "--step", "2"]
-                           if getattr(sys, "frozen", False)
-                           else [sys.executable, "-u", script, self.src,
-                                 "--out", self.idx, "--step", "2"])
-                proc = subprocess.run(command, capture_output=True, text=True,
-                                      encoding="utf-8", errors="replace", cwd=BASE)
-            ctx.cancel_check()
-            for line in (proc.stdout or "").splitlines()[-6:]:
-                self.log("   " + line)
-            if proc.returncode != 0 or not os.path.isfile(index_json):
-                raise RuntimeError("分析失败：%s" % (proc.stderr or "")[-200:])
-        else:
-            legacy = "（旧版身份规则）" if (freshness or {}).get("legacy") else ""
-            self.log("① 素材分析员：已有中立索引且素材身份匹配%s，跳过分析：%s"
-                     % (legacy, self.idx))
-        data = autocut.load_index(self.idx)
-        duration = float(data["duration"])
-        self.log("   素材 %.1f 分钟 / %d 句台词" %
-                 (duration / 60, len(data.get("segments") or [])))
-        self.done("分析", t0)
-        return workflow_engine.StageResult(
-            self.artifact("analyze"),
-            {"index_dir": self.idx, "duration": duration},
-            {"artifact_type": "index", "neutral": True})
-
-    def writer(self, ctx):
-        t0 = time.time()
-        previous = self.payload(ctx, "analyze")
-        idx = previous.get("index_dir") or self.idx
-        data = autocut.load_index(idx)
-        story = bool(edit_modes.profile(self.mode).get("story_structure"))
-        complete = bool(data.get("analysis") and data.get("segments"))
-        built = False
-        if story and complete:
-            script = data.get("script") or {}
-            import cut_strength
-            import source_timeline
-            import script_writer
-            # Older resumed/test workflow objects may predate the explicit
-            # keep_ratio field.  Preserve their script reuse semantics while
-            # still giving rebuilt scripts a deterministic percentage.
-            explicit_keep_ratio = getattr(self, "keep_ratio", None)
-            writer_keep_ratio = cut_strength.normalize_ratio(
-                explicit_keep_ratio,
-                fallback=cut_strength.LEGACY_KEEP_RATIO.get(self.level, 0.75))
-            source_events = script_writer._source_events(data)
-            source_revision = source_timeline.revision(source_events)
-            from llm_gateway import backend_signature
-            mismatch = (str(script.get("cut_level") or "") != self.level
-                        or (explicit_keep_ratio is not None
-                            and script.get("keep_ratio") != writer_keep_ratio)
-                        or str(script.get("mode") or "") != self.mode
-                        or script.get("timeline_schema") != source_timeline.SCHEMA
-                        or script.get("decision_space")
-                        != "source_timeline_event_ids"
-                        or script.get("backend_signature", "local") != backend_signature()
-                        or script.get("timeline_revision") != source_revision)
-            if not script.get("sections") or mismatch:
-                self.log("② 编剧：按%s力度整理全片剧本…" % self.level)
-                script_writer.build(
-                    os.path.join(idx, "index.json"),
-                    on_log=lambda m: self.log("   " + str(m)),
-                    should_stop=self.should_cancel, level=self.level, mode=self.mode,
-                    keep_ratio=writer_keep_ratio)
-                built = True
-            else:
-                self.log("② 编剧：现有剧本已匹配%s力度" % self.level)
-        elif story:
-            self.log("② 编剧：索引不完整，后续使用兜底剧情策略")
-        else:
-            self.log("② 编剧：通用模式不强制生成剧情剧本")
-        self.done("编剧", t0)
-        return workflow_engine.StageResult(
-            self.artifact("writer"), {"index_dir": idx},
-            {"artifact_type": "script", "built": built,
-             "mode": self.mode, "level": self.level})
-
-    def editor(self, ctx):
-        # 剪辑师换人：模型看图 + 听声 + 读台词，自己出剪辑单（model_editor.py）
-        from llm_gateway import api_enabled
-        if getattr(self, "model_editor", False) or api_enabled():
-            self.model_editor = True
-            import model_editor
-            return model_editor.editor_by_model(self, ctx)
-        t0 = time.time()
-        idx = self.payload(ctx, "writer").get("index_dir") or self.idx
-        data = autocut.load_index(idx)
-        old_director = data.get("director_info") or {}
-        from llm_gateway import backend_signature
-        if (str(old_director.get("level") or "") != self.level
-                or old_director.get("backend_signature", "local") != backend_signature()
-                or str(old_director.get("mode") or "") != self.mode):
-            data.pop("director", None)
-        duration = float(data["duration"])
-        conf = edit_modes.apply_to_conf(copy.deepcopy(autocut.load_conf()), self.mode)
-        conf.setdefault("render", {})["scale"] = (
-            conf.get("render", {}).get("scale") or "1920:-2")
-        logs = []
-        self.log("③ 剪辑师：%s / %s力度生成初剪" %
-                 (edit_modes.label(self.mode), self.level))
-        cuts = (autocut.detect_cuts_by_semantics(data, conf)
-                or autocut.detect_cuts(data, conf)[0])
-        candidates = autocut.keep_segments(cuts, duration)
-        # 力度百分比（子枫 2026-11-23）：20~90%，数值越高成片越长。
-        # 从 conf 里读（UI 滑块写进去的 keep_ratio），没设就走原来的三档。
-        _kr = self.keep_ratio
-        try:
-            if _kr is None:
-                _kr = (self.director_conf or {}).get("keep_ratio")
-            # UI 的滑块写在 conf\settings.json（cards_ui.py save_settings），
-            # 导演记忆那份配置里通常没有这个键——两处都要读，不能只读一边。
-            if _kr is None:
-                _set_path = os.path.join(indexer.BASE_DIR, "conf", "settings.json")
-                if os.path.isfile(_set_path):
-                    with open(_set_path, encoding="utf-8") as _set_f:
-                        _kr = (json.load(_set_f) or {}).get("keep_ratio")
-            # 命令行/API 调用方可以直接把 keep_ratio 放进 autocut.json
-            if _kr is None:
-                _kr = (conf or {}).get("keep_ratio")
-            if _kr is not None:
-                _kr = max(0.15, min(1.0, float(_kr)))
-        except Exception:  # noqa: BLE001
-            _kr = None
-        if _kr is not None:
-            self.log("   力度：保留 %.0f%%（目标约 %.0f 分钟）"
-                     % (_kr * 100, (sum(float(b) - float(a) for a, b in candidates)
-                                    * _kr) / 60))
-        spans = autocut.apply_cut_level(
-            dict(data), candidates, conf, self.level,
-            on_log=lambda m: self.add_log(logs, m), keep_ratio=_kr)
-        if not spans and self.confirmed_no_dialogue(data) and duration > 0:
-            # 无对白素材没有可靠的文字语义可供删减。此时保留整条素材，后续
-            # 由听觉和关键画面审稿；不能为了“有剪辑结果”而凭能量峰误删剧情。
-            spans = [(0.0, duration)]
-            self.add_log(logs, "确认无对白：保守保留全片，交由声音和关键画面导演审核")
-        plan = edit_plan.build_plan(
-            source=self.source_identity(), mode=self.mode, level=self.level,
-            config=conf, semantic_spans=spans, versions=self.ARTIFACTS,
-            evidence={"index_schema": data.get("schema") or {},
-                      "editor": {"candidate_count": len(candidates)}})
-        plan_path = self.write_plan("editor", plan, "cut_plan")
-        self.done("初剪", t0)
-        return workflow_engine.StageResult(
-            self.artifact("editor"),
-            {"index_dir": idx, "duration": duration, "conf": conf,
-             "spans": [[a, b] for a, b in spans], "logs": logs,
-             "plan": plan, "plan_path": plan_path,
-             "plan_sha256": plan["plan_sha256"],
-             "task_seed": plan["task_seed"]},
-            {"artifact_type": "cut_plan", "segments": len(spans),
-             "plan_sha256": plan["plan_sha256"]})
-
-    def boundary(self, ctx):
-        t0 = time.time()
-        previous = self.payload(ctx, "editor")
-        spans = self.spans(previous.get("spans"))
-        idx = previous.get("index_dir") or self.idx
-        data = autocut.load_index(idx)
-        plan = dict(previous.get("plan") or {})
-        self.log("④ 边界精修器：逐词时间 + 真实多音轨 + 画面变化保守定切口…")
-        spans, details, summary = self.refine_boundaries(
-            data, spans, previous.get("task_seed") or plan.get("task_seed"))
-        plan = edit_plan.extend_plan(
-            plan, refined_spans=spans,
-            evidence={**dict(plan.get("evidence") or {}),
-                      "boundary": summary})
-        plan_path = self.write_plan(
-            "boundary", plan, "boundary", source_stage="editor")
-        previous.update({
-            "spans": [[a, b] for a, b in spans],
-            "boundary_details": details,
-            "boundary_info": {"status": "refined", "version": 1, **summary},
-            "plan": plan, "plan_path": plan_path,
-            "plan_sha256": plan["plan_sha256"],
-            "task_seed": plan["task_seed"],
-        })
-        self.log("   边界：%d 段，词证据 %d，主音轨活动 %d，其他音轨活动 %d"
-                 % (len(spans), summary["words"], summary["primary_activity"],
-                    summary["secondary_activity"]))
-        self.done("边界精修", t0)
-        return workflow_engine.StageResult(
-            self.artifact("boundary"), previous,
-            {"artifact_type": "boundary_plan", "passthrough": False,
-             "segments": len(spans), "plan_sha256": plan["plan_sha256"]})
 
     def audio_review(self, data, spans, words):
         import director_multimodal
@@ -3198,257 +2963,6 @@ class _WorkflowRun:
                      % (fixed, len(spans), len(merged)))
         return [(a, b) for a, b in merged], fixed
 
-    def _legacy_finalize_cut_points(self, data, spans, logs, source_path=None):
-        """切点定稿：三轴重选 → 删停顿 → 补重选 → 收口 → 三轴复核。
-
-        P2a 只是把这段从 renderer 里抽出来，行为不变。
-        P2b 会把它移到导演审片之前——**审的对象必须是交付的对象**（Q2 冻结）。
-
-        返回 (spans, info)；info 里的 `finalized=True` 是给 Q2 闸门看的凭证。
-        """
-        source_path = source_path or data["source"]
-        _reselect_spans = []
-        _moved = 0
-        _trimmed = 0.0
-        _reverts = 0
-        _fallback = 0
-        # 出片前先重选切点：导演给的切点是按句子边界算的，但真正无缝的位置
-        # 往往在“能量谷底”（ASR 的词尾比真实发音早约 0.1 秒）。这里对每处空隙
-        # 在两端找一对“能量/音色/形状”三轴都匹配的切点，找不到就保留原样。
-        if bool(self.director_conf.get("seam_pick_enabled", True)) and len(spans) > 1:
-            try:
-                import seam_picker
-                import index as _index
-                # Premiere 式媒体索引：切点、停顿、三轴复核共用同一条说话轨
-                # 的 PCM，不允许三个岗位各自把整片重新解码一遍。
-                _selected = self.selected_tracks(data)
-                _speech = self.speech_tracks(data, _selected)
-                _vtr = int((_speech or _selected or [0])[0])
-                _source_cache = None
-                try:
-                    _source_cache = self.ensure_audio_cache(data)
-                    if _source_cache is None:
-                        raise RuntimeError("没有可用的共享音频索引")
-                    _entry = _source_cache.entry(_vtr)
-                    _audio = _source_cache.review_samples(
-                        _vtr, 0.0, float(_entry.get("duration") or 0.0))
-                    _audio_sr = int(_source_cache.sample_rate)
-                except Exception as _cache_err:  # noqa: BLE001
-                    if (_cache_err.__class__.__name__
-                            == "AudioEvidenceCancelled"):
-                        raise workflow_engine.WorkflowCancelled(
-                            str(_cache_err)) from _cache_err
-                    self.add_log(
-                        logs, "   共享音频索引读取失败，兼容解码一次：%s"
-                        % str(_cache_err)[:80])
-                    _audio = seam_picker.load_audio(
-                        data["source"], _index.find_ffmpeg(), track=_vtr)
-                    _audio_sr = int(getattr(seam_picker, "SR", 16000))
-                _gaps = [(spans[i][1], spans[i + 1][0])
-                         for i in range(len(spans) - 1)]
-                import longchain as _lc
-                import llm_config as _llm
-                import proofread as _pf
-                with _pf.Server(port=8269,
-                                model=_llm.pick("director"),
-                                ctx=8192, api_role="director") as _srv:
-                    _cuts = seam_picker.pick_cuts(
-                        data.get("segments") or [], _audio, _gaps,
-                        words=self.words(data), lc_server=_srv)
-                for _k, _row in enumerate(_cuts):
-                    _best = _row.get("best")
-                    if not _best or _k >= len(spans) - 1:
-                        continue
-                    _old = (spans[_k][1], spans[_k + 1][0])
-                    _new = (_best["left_t"], _best["right_t"])
-                    if (abs(_new[0] - _old[0]) < 0.02
-                            and abs(_new[1] - _old[1]) < 0.02):
-                        continue
-                    # 硬保护：重选后的两段都必须是正的。
-                    # 否则会生成“负长度段”，渲染时 -t 变成负数，
-                    # 那一段被整段吃掉——观众听到的就是“话说一半”
-                    # （历史样本：30 处重选里出 1 个负段，总长少 107 秒，
-                    #   复审 3 条半句、0 分）。
-                    _left_end = float(_new[0])
-                    _right_start = float(_new[1])
-                    if _left_end - spans[_k][0] < 0.5:
-                        continue
-                    if spans[_k + 1][1] - _right_start < 0.5:
-                        continue
-                    if _right_start <= _left_end + 0.2:
-                        continue
-                    spans[_k] = (spans[_k][0], _left_end)
-                    spans[_k + 1] = (_right_start, spans[_k + 1][1])
-                    _moved += 1
-                    self.add_log(logs,
-                                 "   切点重选：%.2f→%.2f 改为 %.2f→%.2f"
-                                 "（能量%.1fdB/音色%.0fHz/形状%.1fdB）"
-                                 % (_old[0], _old[1], _new[0], _new[1],
-                                    _best["energy_gap"], _best["tone_gap_hz"],
-                                    _best["shape_rms"]))
-                # Q1 记账：这批里有多少处是"没有合格候选、只能退回边缘区"的
-                _fallback = sum(1 for _row in _cuts
-                                if (_row.get("best") or {}).get("fallback"))
-                if _fallback:
-                    self.log("   Q1 兜底：%d 处没有合格切点，退回边缘区（已记账）"
-                             % _fallback)
-                # 删掉“没有说话的停顿空段”（子枫 2026-11-23）：
-                # 三坐标系搞定之后，再往前延伸一步——说话轨上那些
-                # 3~10 秒的空白（想、换气、看画面）留着就是节奏拖沓。
-                # 判据两条同时成立：能量 < −45dB 且这段时间没有词。
-                if bool(self.director_conf.get("silence_trim_enabled", True)):
-                    try:
-                        import silence_trim as _st
-                        _before = sum(float(b) - float(a) for a, b in spans)
-                        spans, _sil = _st.trim(
-                            source_path, _index.find_ffmpeg(), spans, _vtr,
-                            words=self.words(data),
-                            log=lambda m: self.add_log(logs, m),
-                            audio=_audio, sample_rate=_audio_sr)
-                        _after = sum(float(b) - float(a) for a, b in spans)
-                        _trimmed += max(0.0, _before - _after)
-                        if _before - _after > 0.5:
-                            self.log("   停顿空段：%d 段，成片缩短 %.1f 秒"
-                                     % (len(_sil), _before - _after))
-                            # 删停顿会**新产生接缝**（实测 32 段 → 43 段），
-                            # 这些新接缝从没做过三轴优化——不补一次的话
-                            # 整片三轴超标从 22/24 涨到 35/42。
-                            if _moved and len(spans) > 1:
-                                try:
-                                    _g2 = [(spans[_q][1], spans[_q + 1][0])
-                                           for _q in range(len(spans) - 1)]
-                                    _c2 = seam_picker.pick_cuts(
-                                        data.get("segments") or [], _audio, _g2,
-                                        words=self.words(data))
-                                    _m2 = 0
-                                    for _q, _r2 in enumerate(_c2):
-                                        _b2 = _r2.get("best")
-                                        if not _b2 or _q >= len(spans) - 1:
-                                            continue
-                                        _le = float(_b2["left_t"])
-                                        _rs = float(_b2["right_t"])
-                                        if (_le - spans[_q][0] < 0.3
-                                                or spans[_q + 1][1] - _rs < 0.3
-                                                or _rs <= _le + 0.2):
-                                            continue
-                                        spans[_q] = (spans[_q][0], _le)
-                                        spans[_q + 1] = (_rs, spans[_q + 1][1])
-                                        _m2 += 1
-                                    if _m2:
-                                        self.log("   停顿后三轴重选：%d 处" % _m2)
-                                except Exception as _p2_err:  # noqa: BLE001
-                                    self.add_log(logs, "   停顿后三轴重选跳过：%s"
-                                                 % str(_p2_err)[:60])
-                    except Exception as _st_err:  # noqa: BLE001
-                        self.add_log(logs, "   停顿空段跳过：%s" % str(_st_err)[:60])
-                if _moved:
-                    # 顺序必须是：切点重选 → 词收口 → 句子收口。
-                    # 词收口（word_safe_spans）会把切点吸到“词边界”，
-                    # 而词边界常常落在句子中间——它跑在句子收口之后就会
-                    # 把句子重新切开（历史样本出现过 4 条半句、0 分）。
-                    # 所以句子收口必须放在最后一步。
-                    _limit = float(data.get("duration_exact")
-                                   or data.get("duration") or 0.0)
-                    # 记住“重选后的位置”：后面收口如果把三轴搞失配了，
-                    # 要能回到这里（子枫 2026-11-23：三轴伪装好就是正常）。
-                    _reselect_spans = [(float(a), float(b)) for a, b in spans]
-                    spans, _snaps = self.word_safe_spans(
-                        spans, self.words(data), duration=_limit)
-                    if _snaps:
-                        self.add_log(logs, "   切点收口：%d 处吸到词边界"
-                                     % len(_snaps))
-                    # 诊断：切点重选后，哪些句子被切成了 30%~95%
-                    try:
-                        _cov = []
-                        for _si, _sg in enumerate(data.get("segments") or []):
-                            _a, _b = float(_sg[0]), float(_sg[1])
-                            if _b - _a < 0.15:
-                                continue
-                            _kp = 0.0
-                            for _x, _y in spans:
-                                if _y > _a and _x < _b:
-                                    _kp += min(_b, _y) - max(_a, _x)
-                            _r = _kp / (_b - _a)
-                            if 0.30 < _r < 0.95:
-                                _cov.append((_si + 1, round(_r * 100)))
-                        if _cov:
-                            self.log("   [诊断] 重选后被切开的句子 %d 句：%s"
-                                     % (len(_cov), _cov[:8]))
-                    except Exception:
-                        pass
-                    spans, _sstat = self.sentence_safe_spans(
-                        spans, data.get("segments") or [], duration=_limit)
-                    if _sstat.get("expanded") or _sstat.get("dropped"):
-                        self.add_log(logs,
-                                     "   切点后句子收口：补全 %d 句、去掉 %d 处碎片"
-                                     % (_sstat["expanded"], _sstat["dropped"]))
-                    # 三轴复核（子枫 2026-11-23 / 方案 A）：
-                    # 收口会把切点从“能量谷底”拉回“句子/词边界”，
-                    # 拉完三轴可能就失配了（实测 314 秒那处音色差 2592Hz）。
-                    # 所以逐接缝再算一次，失配就退回“重选后的位置”——
-                    # 你的标准是“三轴伪装好就是正常”，句子切一点不要紧。
-                    try:
-                        import seam_picker as _spc
-                        import tolerance as _tol
-                        _au = _audio
-                        _reverted = 0
-                        for _k2 in range(min(len(spans), len(_reselect_spans)) - 1):
-                            _a = float(spans[_k2][1])
-                            _b = float(spans[_k2 + 1][0])
-                            _ra = float(_reselect_spans[_k2][1])
-                            _rb = float(_reselect_spans[_k2 + 1][0])
-                            if abs(_a - _ra) < 0.02 and abs(_b - _rb) < 0.02:
-                                continue      # 收口没动过这处
-                            _axes = _spc.seam_axes(_au, _a, _b)
-                            _eg = _axes["energy_db"]
-                            _tg = _axes["tone_hz"]
-                            _sg = _axes["shape_db"]
-                            if _tol.combine(_tol.energy_grade(_eg),
-                                            _tol.tone_grade(_tg),
-                                            _tol.shape_grade(_sg)) == "over":
-                                spans[_k2] = (_reselect_spans[_k2][0], _ra)
-                                spans[_k2 + 1] = (_rb, _reselect_spans[_k2 + 1][1])
-                                _reverted += 1
-                        _reverts = _reverted
-                        if _reverted:
-                            self.log("   三轴复核：%d 处收口后失配，已退回重选位置"
-                                     % _reverted)
-                    except Exception as _ax_err:  # noqa: BLE001
-                        self.add_log(logs, "   三轴复核跳过：%s" % str(_ax_err)[:60])
-                    self.log("   切点重选：%d 处换到了三轴更匹配的位置" % _moved)
-            except Exception as _sp_err:  # noqa: BLE001
-                from llm_gateway import propagate_api_error
-                propagate_api_error(_sp_err)
-                self.add_log(logs, "   切点重选跳过：%s" % str(_sp_err)[:80])
-
-        # 复审能发现的切点问题，定稿前先自己换位置（发现→修）
-        spans, _seam_fixed = self.auto_fix_seams(spans, data)
-
-        # A21：成片开头必须是第一个字，不许留静音。
-        # 边界精修会按音轨活动把段 1 起点往外扩（实测 4.75s → 2.0s，
-        # 那 2.75 秒是 -70dB 静音，成片一开头就没声音）。这里最后收一道，
-        # Q2 之后冻结的就是收口后的时间轴，审的和交的是同一版。
-        try:
-            _segs = [s for s in (data.get("segments") or []) if len(s) > 1]
-            if spans and _segs:
-                _first = min(float(s[0]) for s in _segs)
-                import coords as _coords
-                _pad = float(getattr(_coords, "CUT_PAD_MS", 150)) / 1000.0
-                _limit = max(0.0, _first - _pad)
-                _a0 = float(spans[0][0])
-                if _a0 < _limit - 0.05:
-                    spans[0] = (_limit, spans[0][1])
-                    self.log("   开头收口：起点 %.2fs → %.2fs（首字 %.2fs 前 %.0fms）"
-                             % (_a0, _limit, _first, _pad * 1000))
-        except Exception as _hd_err:  # noqa: BLE001
-            self.add_log(logs, "   开头收口跳过：%s" % str(_hd_err)[:80])
-
-        return spans, {"finalized": True, "moved": _moved,
-                       "trimmed_seconds": round(_trimmed, 1),
-                       "reverts": _reverts, "fallback": int(_fallback),
-                       "reselect_spans": [[round(a, 3), round(b, 3)]
-                                          for a, b in _reselect_spans],
-                       "segments": len(spans)}
 
     def finalize_cut_points(self, data, spans, logs, source_path=None):
         """Finalize one semantic-safe, waveform-aligned timeline revision.
@@ -3723,534 +3237,18 @@ class _WorkflowRun:
             "boundary_closure": closure,
         }
 
-    def renderer(self, ctx):
-        t0 = time.time()
-        previous = self.payload(ctx, "transition")
-        self.require_director_approval(previous)
-        idx = previous.get("index_dir") or self.idx
-        data = autocut.load_index(idx)
-        spans = self.spans(previous.get("spans"))
-        seams = list(previous.get("seams") or [])
-        conf = previous.get("conf") or {}
-        logs = list(previous.get("logs") or [])
-        out = os.path.join(self.out_dir, self.stem + "_自动剪辑.mp4")
-        subtitles = [(float(s[0]), float(s[1]), str(s[2] or ""))
-                     for s in data.get("segments") or []]
-        bgm_conf = bgm_mod.load_conf()
-        bgm_conf["sections"] = "1"
-        # 用户未显式设置种子时，用最终不可变计划固定换曲位置与选择。
-        if not bgm_conf.get("seed"):
-            bgm_conf["seed"] = (previous.get("plan_sha256")
-                                or previous.get("task_seed") or self.task_id)
-        if self.loudness_norm is not None:
-            enabled = (str(self.loudness_norm).strip().lower()
-                       not in ("", "0", "false", "no", "off", "none"))
-            bgm_conf["loudness_norm"] = "1" if enabled else "0"
-        self.log("⑦ 渲染器：输出成片、字幕时间线和音频混合…")
-        # 合成前逐轨审（子枫 2026-11-23）：
-        # 「审核要能发现问题是什么音轨上的问题、什么问题，
-        #   这样才能单独改一个音轨。」
-        # 合成后声音混在一起就只能靠猜，所以这一步必须在 render 之前。
-        track_findings = []
-        if bool(self.director_conf.get("track_audit_enabled", True)):
-            try:
-                import track_audit
-                _kinds = data.get("track_kinds") or {}
-                _selected = set(self.selected_tracks(data))
-                # 只审最终会进入成片的轨；共享缓存也严格按轨读取，不混音。
-                _kinds = {
-                    key: value for key, value in _kinds.items()
-                    if str(key).lstrip("-").isdigit()
-                    and int(key) in _selected
-                }
-                if _kinds:
-                    self.log("   逐轨审核：%d 条轨各自检查（合成前）…"
-                             % len(_kinds))
-                    track_findings = track_audit.audit(
-                        data["source"], __import__("index").find_ffmpeg(),
-                        _kinds, words=self.words(data), spans=spans,
-                        audio_cache=self.ensure_audio_cache(data))
-                    _sum = track_audit.summarize(track_findings)
-                    for _name, _n in sorted(_sum["by_track"].items()):
-                        self.add_log(logs, "     %s：%d 个问题" % (_name, _n))
-                    if _sum["critical"]:
-                        self.log("   逐轨审核：%d 个严重问题（%s）"
-                                 % (_sum["critical"],
-                                    "、".join("%s×%d" % (k, v) for k, v
-                                              in _sum["by_kind"].items())))
-                    else:
-                        self.log("   逐轨审核：%d 个问题，无阻断项"
-                                 % _sum["count"])
-            except Exception as _ta_err:  # noqa: BLE001
-                if (_ta_err.__class__.__name__
-                        == "AudioEvidenceCancelled"):
-                    raise workflow_engine.WorkflowCancelled(
-                        str(_ta_err)) from _ta_err
-                self.add_log(logs, "   逐轨审核跳过：%s" % str(_ta_err)[:80])
-        # 混音之前，先在“游戏轨”上把音效压掉。
-        # 为什么不在成片上做：混音不可逆，合成后人声和音效已经搅在一起，
-        # 只能靠频谱猜（实测误压 8.4% 的人声）。在原始游戏轨上做，
-        # 空档 -96dB、音效 -29dB，差 67dB，误压降到 0.8% 且人声零损伤。
-        source_path = data["source"]
-        if bool(self.director_conf.get("game_audio_enabled", False)):
-            try:
-                import game_audio
-                import index as _index
-                import hashlib
-                _cache = os.path.join(
-                    idx, "game_audio",
-                    hashlib.sha1(str(source_path).encode("utf-8")).hexdigest()[:16]
-                    + ".mp4")
-                if not os.path.isfile(_cache) or os.path.getsize(_cache) <= 0:
-                    os.makedirs(os.path.dirname(_cache), exist_ok=True)
-                    self.log("   游戏轨处理：在原始音轨上压音效（混音前）…")
-                    _spans = game_audio.suppress_track(
-                        source_path, _cache, _index.find_ffmpeg(),
-                        track=int(self.director_conf.get(
-                            "game_audio_track", 1) or 1))
-                    self.log("   游戏轨处理：%d 段音效已压，人声轨未动" % len(_spans))
-                else:
-                    self.log("   游戏轨处理：复用已处理源片")
-                source_path = _cache
-            except Exception as _ga_err:  # noqa: BLE001
-                self.add_log(logs, "   游戏轨处理跳过：%s" % str(_ga_err)[:80])
-                source_path = data["source"]
-        # Q2 冻结闸：渲染阶段不许再改切点。审的对象必须就是交付的对象。
-        plan_spans = [(float(a), float(b)) for a, b in
-                      ((previous.get("plan") or {}).get("final_render_spans") or [])]
-        if not plan_spans:
-            raise RuntimeError("Q2 冻结：计划里没有 final_render_spans，拒绝渲染")
-        if len(plan_spans) != len(spans):
-            raise RuntimeError(
-                "Q2 冻结：段数不一致（已审计划 %d 段 / 渲染 %d 段）"
-                % (len(plan_spans), len(spans)))
-        for _i, ((_pa, _pb), (_sa, _sb)) in enumerate(zip(plan_spans, spans), 1):
-            if abs(_pa - _sa) > 0.002 or abs(_pb - _sb) > 0.002:
-                raise RuntimeError(
-                    "Q2 冻结：第 %d 段与已审计划不一致（%.3f→%.3f vs %.3f→%.3f）"
-                    % (_i, _pa, _pb, _sa, _sb))
-        self.log("   Q2 冻结：渲染时间线与已审计划逐段一致（%d 段）" % len(spans))
-        self.log("   [诊断] 传入渲染：%d 段，总长 %.1f 秒"
-                 % (len(spans), sum(float(b) - float(a) for a, b in spans)))
-        try:
-            import json as _json3
-            with open(os.path.join(idx, "_spans_before_render.json"),
-                      "w", encoding="utf-8") as _span_file:
-                _json3.dump([list(map(float, s)) for s in spans],
-                            _span_file, ensure_ascii=False)
-        except Exception:
-            pass
-        info = autocut.render(
-            source_path, spans, seams, out, conf,
-            on_log=lambda m: self.add_log(logs, m), cancel=self.should_cancel,
-            subs=subtitles, sub_burn=self.burn_subs,
-            # BGM 不在这里混——按流程它要等审核通过之后才作为“新的一条轨”加进去
-            # （子枫 11：【剪辑】新增新的一条音轨，轨道随意，这是 bgm 轨道）。
-            bgm=False, bgm_conf=bgm_conf,
-            tracks=self.tracks, data=data)
-        if not os.path.isfile(out) or os.path.getsize(out) <= 0:
-            raise RuntimeError("出片流程返回成功，但没有生成有效文件：%s" % out)
-        rendered_qc = {"status": "disabled", "passed": None}
-        rendered_qc["track_findings"] = track_findings
-        rendered_qc_path = None
-        learning_reinforcement = {
-            "status": "pending_final_review", "rewarded": 0, "penalized": 0,
-        }
-        if bool(self.director_conf.get("rendered_review_enabled", True)):
-            self.log("   交付复审：实际复听输出音轨并检查最终画面接缝…")
-            try:
-                import rendered_output_qc
-                rendered_qc = rendered_output_qc.review_rendered_output(
-                    out, timeline=(info or {}).get("timeline") or [],
-                    sequence_timeline=(info or {}).get("timeline_v2"),
-                    words=self.words(data),
-                    segments=data.get("segments") or [],
-                    skip_ranges=tuple((info or {}).get("chapter_ranges") or ()),
-                    expected_duration=(
-                        float(((info or {}).get("timeline_v2") or {}).get(
-                            "duration") or 0.0)
-                        or (sum(float(row[2]) for row in
-                                ((info or {}).get("timeline") or [])
-                                if len(row) >= 3)
-                            + float((info or {}).get(
-                                "chapter_seconds") or 0.0))),
-                    selected_tracks=self.selected_tracks(data),
-                    expect_audio=bool(data.get("audio_streams")),
-                    output_dir=os.path.join(
-                        idx, "rendered_output_qc",
-                        str(previous.get("plan_sha256") or self.task_id)[:16]),
-                    max_nodes=int(self.director_conf.get(
-                        "rendered_review_max_nodes", 12) or 12),
-                    should_cancel=self.should_cancel,
-                    use_vlm=bool(self.director_conf.get("visual_use_vlm", False)),
-                    vlm_tier=str(self.director_conf.get(
-                        "visual_vlm_tier", "fast") or "fast"))
-            except rendered_output_qc.RenderedOutputCancelled as exc:
-                raise workflow_engine.WorkflowCancelled(str(exc)) from exc
-            rendered_qc["status"] = "passed" if rendered_qc.get("passed") else "needs_rework"
-            # 接缝体检：逐处比对声音与画面连续性。它回答的是"观众会不会觉得卡"，
-            # 和上面的静态 QC 互补——静态 QC 查"字有没有被切"，这里查"接缝顺不顺"。
-            # 只报告不阻断（换切点的自动修复还没做），先积累数据。
-            if bool(self.director_conf.get("seam_review_enabled", True)):
-                self.log("   接缝体检：逐处比对声音与画面连续性…")
-                try:
-                    import seam_continuity
-                    seams = seam_continuity.score_seams(
-                        out, (info or {}).get("timeline") or [],
-                        smooth_at=(info or {}).get("smooth_seams") or (),
-                        should_cancel=self.should_cancel)
-                    # 出片前这一关用“宽松标准”：机器的精度远超人耳
-                    # （机器看得见 0.5dB/50Hz，人耳只能听出约 3dB 和明显的音色变化）。
-                    # 所以只要接缝跳变落在这个说话人自己的正常分布里就算过。
-                    _gate = float(self.director_conf.get(
-                        "seam_review_gate", 0.45) or 0.45)
-                    summary = seam_continuity.summarize(seams, gate=_gate)
-                    rendered_qc["seams"] = summary
-                    # Q3 回执 + 交付闸（2026-11-24）：逐缝把三轴值、矩阵行号、
-                    # 档位写进 coords_report.json。以前接缝体检只打一句日志，
-                    # 判据不落盘、不阻断——"看了等于没看"。
-                    try:
-                        import coords_report as _cr
-                        _points = [float(row.get("at") or 0.0)
-                                   for row in seams or []]
-                        _rep = _cr.build(out, _points,
-                                         ffmpeg=indexer.find_ffmpeg(),
-                                         should_cancel=self.should_cancel,
-                                         extra={"source": data.get("source"),
-                                                "spans": len(spans)})
-                        _rep_path = _cr.write(
-                            _rep, os.path.join(self.idx, "coords_report.json"))
-                        _verdict = _cr.verdict(_rep)
-                        rendered_qc["coords"] = _rep["summary"]
-                        rendered_qc["coords_gate"] = _verdict
-                        rendered_qc["coords_report"] = _rep_path
-                        _sum = _rep["summary"]
-                        _rel = _sum.get("relative") or {}
-                        self.log(
-                            "   三轴回执：%d 处接缝，绿 %d / 黄 %d / 红 %d"
-                            "（严格超限 %.0f%%；相对超标 %.0f%%，P90 %.1fdB；P0 %d 处）"
-                            % (_sum["total"], _sum["green"], _sum["yellow"],
-                               _sum["red"], _sum["over_ratio"] * 100,
-                               float(_rel.get("over_ratio") or 0.0) * 100,
-                               float(_rel.get("p90_db") or 0.0), _sum["p0"]))
-                        if not _verdict["passed"]:
-                            self.log("   Q3 交付闸：不过（%s）"
-                                     % (_verdict.get("reason") or "超标"))
-                        else:
-                            _lim = _verdict.get("limits") or {}
-                            self.log(
-                                "   Q3 交付闸：通过（相对超标上限 %.0f%%，P0 上限 %d）"
-                                % (float(_lim.get("relative_over") or 0.0) * 100,
-                                   int(_lim.get("p0") or 0)))
-                    except Exception as _cr_err:  # noqa: BLE001
-                        if isinstance(_cr_err, audio_evidence_cache.AudioEvidenceCancelled):
-                            raise workflow_engine.WorkflowCancelled(str(_cr_err)) from _cr_err
-                        # 回执出不来 = 判不了 = 不许默认通过（E08）。
-                        rendered_qc["coords_gate"] = {
-                            "passed": False,
-                            "reason": "回执生成失败：%s" % str(_cr_err)[:80],
-                        }
-                        self.add_log(logs, "   三轴回执失败（按不通过处理）：%s"
-                                     % str(_cr_err)[:100])
-                    if summary["count"]:
-                        worst = summary["worst"][0] if summary["worst"] else None
-                        if summary["bad"]:
-                            self.log(
-                                "   接缝体检：%d 处偏卡（阈值 %.2f）%s"
-                                % (summary["bad"], summary["gate"],
-                                   ("，最低 %.2f 分 @ %.1f 秒"
-                                    % (worst["total"], worst["at"]))
-                                   if worst else ""))
-                            for row in summary["worst"][:5]:
-                                if row["total"] >= summary["gate"]:
-                                    continue
-                                detail = row.get("audio_detail") or {}
-                                self.log(
-                                    "     卡 %.1f 秒：声音 %.2f / 画面 %.2f（%s）"
-                                    % (row["at"], row["audio"], row["visual"],
-                                       "人声收尾但背景声断开"
-                                       if not detail.get("natural_pause", True)
-                                       else "自然停顿"))
-                        else:
-                            self.log("   接缝体检：%d 处全部顺畅"
-                                     % summary["count"])
-                except Exception as exc:  # noqa: BLE001
-                    if isinstance(exc, (audio_evidence_cache.AudioEvidenceCancelled,
-                                        workflow_engine.WorkflowCancelled)):
-                        raise workflow_engine.WorkflowCancelled(str(exc)) from exc
-                    self.log("   接缝体检失败（不影响交付）：%s"
-                             % str(exc)[:120])
-            # 段落体检：句级管"一句话说完"，接缝管"这一刀顺不顺"，
-            # 段落管"这一章还讲不讲得完、有没有跳段"。三者尺度不同。
-            if bool(self.director_conf.get("paragraph_review_enabled", True)):
-                try:
-                    import paragraph_qc
-                    para = paragraph_qc.summarize(
-                        (data.get("script") or {}).get("sections") or [],
-                        (info or {}).get("spans") or [])
-                    rendered_qc["paragraphs"] = para
-                    rows = para.get("chapters") or []
-                    if rows:
-                        self.log("   段落体检：%d 章，保留 %.0f%%~%.0f%%"
-                                 % (len(rows),
-                                    min(r["ratio"] for r in rows) * 100,
-                                    max(r["ratio"] for r in rows) * 100))
-                    for row in para.get("thin") or []:
-                        self.log("     第%d章「%s」只留了 %.0f%%，可能讲不完"
-                                 % (row["index"], row["title"],
-                                    row["ratio"] * 100))
-                    for row in para.get("vanished") or []:
-                        self.log("     整章消失：第%d章「%s」"
-                                 % (row["index"], row["title"]))
-                    for row in para.get("jumps") or []:
-                        self.log("     第%d章「%s」章内最大跳跃 %.0f 秒"
-                                 % (row["index"], row["title"], row["biggest"]))
-                except Exception as exc:  # noqa: BLE001
-                    self.log("   段落体检失败（不影响交付）：%s"
-                             % str(exc)[:120])
-            rendered_qc_path = os.path.join(
-                idx, "rendered_output_qc",
-                str(previous.get("plan_sha256") or self.task_id)[:16],
-                "rendered_output_qc.json")
-            _atomic_write_json(rendered_qc_path, rendered_qc)
-            _coords_gate = rendered_qc.get("coords_gate") or {}
-            _coords_ok = bool(_coords_gate.get("passed", True))
-            _review_ok = bool(rendered_qc.get("passed")) and _coords_ok
-            if not _review_ok:
-                _why = ("静态复审未通过（得分 %.1f，否决 %d，重大问题 %d）"
-                        % (float(rendered_qc.get("score") or 0.0),
-                           int(rendered_qc.get("veto_count") or 0),
-                           int(rendered_qc.get("major_issues") or 0))
-                        if not rendered_qc.get("passed") else
-                        ("三轴交付闸未通过（%s）"
-                         % (_coords_gate.get("reason") or "超限率高")))
-                # 默认降级：函数只标记问题并返回，不再拦住出片
-                self.block_failed_rendered_review(
-                    previous, rendered_qc, rendered_qc_path,
-                    "实际成片复审未通过：%s" % _why,
-                    phase="pre_bgm")
-            else:
-                self.log("   交付复审：通过 %.1f 分（听觉、视觉和词级时间线证据齐全）"
-                         % float(rendered_qc.get("score") or 0.0))
-            # ---- 审核通过之后才加 BGM ----
-            # 按子枫的流程（11）：审核没问题之后，才「新增一条音轨」放 BGM，
-            # 加完再走一遍复审（12）。所以 BGM 在 render 时是关掉的。
-            if self.use_bgm:
-                try:
-                    import bgm as _bgm
-                    self.log("   加 BGM：新增一条音轨并混入成片…")
-                    _b = _bgm.attach(out, conf=bgm_conf,
-                                     log=lambda m: self.add_log(logs, "     " + str(m)))
-                    if _b:
-                        rendered_qc["bgm"] = _b
-                        self.log("      BGM：%s（%.0f 秒起）"
-                                 % (str(_b.get("track", ""))[-40:],
-                                    float(_b.get("start") or 0)))
-                        # attach() 会把原声音和 BGM 混成一条最终音轨并原地替换
-                        # 文件，因此旧音频证据已失效。必须对最终文件重新建缓存、
-                        # 复听并重写交付报告；不能把同一条混合轨误当作两条轨审。
-                        try:
-                            pre_bgm_qc = rendered_qc
-                            post_bgm_qc = rendered_output_qc.review_rendered_output(
-                                out, timeline=(info or {}).get("timeline") or [],
-                                sequence_timeline=(info or {}).get("timeline_v2"),
-                                words=self.words(data),
-                                segments=data.get("segments") or [],
-                                skip_ranges=tuple(
-                                    (info or {}).get("chapter_ranges") or ()),
-                                expected_duration=float(
-                                    ((info or {}).get("timeline_v2") or {}).get(
-                                        "duration") or 0.0) or None,
-                                selected_tracks=[0], expect_audio=True,
-                                output_dir=os.path.join(
-                                    idx, "rendered_output_qc",
-                                    str(previous.get("plan_sha256")
-                                        or self.task_id)[:16], "post_bgm"),
-                                max_nodes=int(self.director_conf.get(
-                                    "rendered_review_max_nodes", 12) or 12),
-                                should_cancel=self.should_cancel,
-                                use_vlm=bool(self.director_conf.get(
-                                    "visual_use_vlm", False)),
-                                vlm_tier=str(self.director_conf.get(
-                                    "visual_vlm_tier", "fast") or "fast"))
-                            post_bgm_qc["status"] = (
-                                "passed" if post_bgm_qc.get("passed")
-                                else "needs_rework")
-                            post_bgm_qc["bgm"] = _b
-                            post_bgm_qc["pre_bgm"] = {
-                                "passed": pre_bgm_qc.get("passed"),
-                                "score": pre_bgm_qc.get("score"),
-                                "sequence_revision": pre_bgm_qc.get(
-                                    "sequence_revision"),
-                            }
-                            rendered_qc = post_bgm_qc
-                            if not rendered_qc.get("passed"):
-                                self.block_failed_rendered_review(
-                                    previous, rendered_qc, rendered_qc_path,
-                                    "BGM 混音后的最终成片复审未通过（得分 %.1f，否决 %d）"
-                                    % (float(rendered_qc.get("score") or 0.0),
-                                       int(rendered_qc.get("veto_count") or 0)),
-                                    phase="post_bgm")
-                            if rendered_qc.get("passed"):
-                                self.log("   加 BGM 后复审：最终混合音轨通过 %.1f 分"
-                                         % float(rendered_qc.get("score") or 0.0))
-                        except rendered_output_qc.RenderedOutputCancelled as exc:
-                            raise workflow_engine.WorkflowCancelled(str(exc)) from exc
-                except (RenderedOutputReviewFailed,
-                        workflow_engine.WorkflowCancelled):
-                    raise
-                except Exception as _bgm_err:  # noqa: BLE001
-                    self.add_log(logs, "   加 BGM 跳过：%s" % str(_bgm_err)[:80])
-            if rendered_qc_path:
-                _atomic_write_json(rendered_qc_path, rendered_qc)
-            if (rendered_qc.get("passed") and
-                    not getattr(self, "_render_degraded", None)):
-                try:
-                    learning_reinforcement = self.reinforce_director_learning(
-                        previous, rendered_qc, True)
-                    if learning_reinforcement.get("rewarded"):
-                        self.log("   导演学习：成片验证通过，奖励 %d 条经验；重复成功后才会晋升" %
-                                 learning_reinforcement["rewarded"])
-                except Exception as exc:  # noqa: BLE001
-                    self.log("   导演学习奖励保存失败（不影响已通过成片）：%s" % str(exc)[:120])
-            else:
-                # Delivering a reviewable draft is not a successful review.
-                # Keep the negative feedback already recorded at the gate;
-                # never reward the same failed cut just because it was saved.
-                learning_reinforcement = dict(rendered_qc.get(
-                    "learning_reinforcement") or {
-                        "status": "skipped", "rewarded": 0, "penalized": 0,
-                        "reason": "review_not_passed"})
-        previous.update({"out": out, "info": info, "logs": logs,
-                         "rendered_output_qc": rendered_qc,
-                         "rendered_output_qc_path": rendered_qc_path,
-                         "learning_reinforcement": learning_reinforcement})
-        self.done("出片", t0)
-        return workflow_engine.StageResult(
-            self.artifact("renderer"), previous,
-            {"artifact_type": "render", "path": out})
-
-    def finalize(self, ctx):
-        t0 = time.time()
-        previous = self.payload(ctx, "renderer")
-        idx = previous.get("index_dir") or self.idx
-        data = autocut.load_index(idx)
-        duration = float(previous.get("duration") or data.get("duration") or 0)
-        spans = self.spans(previous.get("spans"))
-        conf = previous.get("conf") or {}
-        kinds = dict(previous.get("kinds") or {})
-        logs = list(previous.get("logs") or [])
-        out = str(previous.get("out") or "")
-        info = previous.get("info") or {}
-        made = []
-        try:
-            timeline = ((info.get("timeline_v2") or info.get("timeline"))
-                        if isinstance(info, dict) else None)
-            if timeline:
-                sub_info = autocut.export_subs(
-                    data, out, timeline, res=autocut.out_resolution(conf, data))
-                for key in ("srt", "ass"):
-                    path = (sub_info or {}).get(key)
-                    if path and os.path.isfile(path) and os.path.getsize(path) > 0:
-                        made.append(path)
-                if made:
-                    self.log("字幕：已生成 %d 个旁挂文件" % len(made))
-                elif data.get("segments"):
-                    self.log("字幕：成片时间轴里没有可导出的台词")
-            elif data.get("segments"):
-                self.log("字幕没导出：出片结果里缺少 timeline")
-        except Exception as exc:  # noqa: BLE001
-            self.log("字幕没导出（不影响成片）：%s" % str(exc)[:120])
-        minutes = float(info.get("minutes") or 0)
-        report = os.path.join(self.out_dir, self.stem + "_自动任务.md")
-        with open(report, "w", encoding="utf-8") as fh:
-            fh.write("# 自动任务报告：%s\n\n" % self.stem)
-            fh.write("- 任务：%s\n" % self.task_id)
-            fh.write("- 原片：%.1f 分钟\n- 成片：%.1f 分钟（保留 %.0f%%）\n"
-                     % (duration / 60, minutes,
-                        minutes * 60 / max(1, duration) * 100))
-            fh.write("- 剪辑模式：%s（%s）\n" %
-                     (edit_modes.label(self.mode), self.mode))
-            fh.write("- 段数：%d / 单段中位 %.1f 秒\n" %
-                     (len(spans), _median(spans)))
-            fh.write("- 转场：%s\n- 编码：%s\n- BGM：%s\n"
-                     % (kinds, conf.get("render", {}).get("encoder"),
-                        "开（分段换曲）" if self.use_bgm else "关"))
-            fh.write("- 字幕：%d 个%s\n"
-                     % (len(made), ("（%s）" % "、".join(
-                         os.path.basename(p) for p in made)) if made else ""))
-            rendered_qc = previous.get("rendered_output_qc") or {}
-            fh.write("- 实际成片复审：%s%s\n" % (
-                ("未启用" if rendered_qc.get("status") == "disabled" else
-                 ("通过" if rendered_qc.get("passed") else "未通过")),
-                ("（%.1f 分）" % float(rendered_qc.get("score")))
-                if rendered_qc.get("score") is not None else ""))
-            director_review = previous.get("director_multimodal_audit") or {}
-            debrief = director_review.get("debrief") or {}
-            reinforcement = previous.get("learning_reinforcement") or {}
-            if debrief:
-                fh.write("- 导演复盘：发现 %d / 已解决 %d / 剩余 %d\n" % (
-                    int(debrief.get("issues_discovered") or 0),
-                    int(debrief.get("issues_resolved") or 0),
-                    int(debrief.get("remaining_serious") or 0)))
-                fh.write("- 学习结果：候选 %d 条 / 奖励 %d 条 / 负反馈 %d 条\n" % (
-                    len(director_review.get("learning_candidate_ids") or []),
-                    int(reinforcement.get("rewarded") or 0),
-                    int(reinforcement.get("penalized") or 0)))
-            fh.write("- 总耗时：%.0f 秒\n\n## 阶段耗时\n" %
-                     (time.time() - self.started))
-            for name, seconds in self.stages:
-                fh.write("- %s：%.1f 秒\n" % (name, seconds))
-            if debrief:
-                fh.write("\n## 导演教导与学习\n")
-                for lesson in debrief.get("lessons") or []:
-                    result_label = {
-                        "candidate": "候选经验（等待成片/后续任务强化）",
-                        "validated": "已验证经验",
-                        "task_only": "仅当前任务",
-                    }.get(str(lesson.get("result") or ""),
-                          str(lesson.get("result") or "未知"))
-                    fh.write("- %s：%s；%s；证据：%s\n" % (
-                        str(lesson.get("role") or "导演"),
-                        str(lesson.get("rule") or ""), result_label,
-                        str(lesson.get("evidence") or "")))
-                fh.write("\n%s\n" % str(debrief.get("promotion_policy") or ""))
-            fh.write("\n## 决策日志\n```\n")
-            fh.write("\n".join(logs[-60:]))
-            fh.write("\n```\n")
-        self.done("字幕与收尾", t0)
-        self.log("⑧ 完成：%s（%.1f 分钟）" % (out, minutes))
-        result = {
-            "out": out, "report": report, "minutes": minutes,
-            "segments": len(spans), "stages": list(self.stages),
-            "total_sec": round(time.time() - self.started, 1),
-            "index_dir": idx, "subtitles": made, "edit_mode": self.mode,
-            "task_id": self.task_id, "workflow": workflow_engine.FULL_AUTO,
-            "plan_path": previous.get("plan_path"),
-            "plan_sha256": previous.get("plan_sha256"),
-            "director_passed": bool((previous.get("director_multimodal_audit") or {}).get("passed")),
-            "rendered_review_passed": (
-                previous.get("rendered_output_qc") or {}).get("passed"),
-            "rendered_review_report": previous.get("rendered_output_qc_path"),
-            "director_debrief": (
-                previous.get("director_multimodal_audit") or {}).get("debrief"),
-            "learning_reinforcement": previous.get("learning_reinforcement"),
-        }
-        return workflow_engine.StageResult(
-            self.artifact("finalize"), result,
-            {"artifact_type": "final", "path": out})
 
     def handlers(self):
         return {name: getattr(self, name) for name in workflow_engine.STAGE_ORDER}
 
 
-def _prepare_memory(memory, task_id, src, mode, level):
+def _prepare_memory(memory, task_id, src, mode, level, request=None):
     if memory is None:
         return
     get_task = getattr(memory, "get_task", None)
     create_task = getattr(memory, "create_task", None)
     if callable(get_task) and callable(create_task) and get_task(task_id) is None:
-        create_task({"sources": [os.path.abspath(src)]}, mode=mode, level=level,
+        create_task({"sources": [os.path.abspath(src)], "request": request}, mode=mode, level=level,
                     task_id=task_id, status="pending")
 
 
@@ -4265,44 +3263,53 @@ def run_one(src: str, level="medium", use_bgm=True, index_dir=None,
             burn_subs=False, loudness_norm=None, should_cancel=None,
             mode="gameplay", workflow=workflow_engine.FULL_AUTO,
             task_id=None, memory=None, resume=False, stage_handlers=None,
-            on_progress=None, model_editor=False, keep_ratio=None):
+            on_progress=None, model_editor=False, keep_ratio=None,
+            analysis_tracks=audio_selection.FOLLOW_OUTPUT):
     """Run neutral analysis or the complete role workflow.
     """
-    import cut_strength
-    from llm_gateway import api_enabled
-    model_editor = bool(model_editor) or api_enabled()
+    request = EditRequest.build(src, mode, level, keep_ratio, tracks, workflow,
+                                use_bgm, burn_subs, loudness_norm, model_editor, analysis_tracks)
+    mode, level, keep_ratio = request.mode, request.level, request.keep_ratio
+    tracks = list(request.tracks) if request.tracks is not None else None
+    model_editor = request.model_editor
     task_id = str(task_id or _new_task_id(src))
-    mode = edit_modes.normalize(mode)
-    if keep_ratio is None:
-        keep_ratio = cut_strength.normalize_ratio(
-            cut_strength.LEGACY_KEEP_RATIO.get(str(level).lower()))
-    else:
-        keep_ratio = cut_strength.normalize_ratio(keep_ratio)
-    level = cut_strength.level_for_ratio(keep_ratio)
     runtime = _WorkflowRun(
         src, level, use_bgm, index_dir, on_log, force_reindex, tracks,
         output_dir, burn_subs, loudness_norm, should_cancel, mode, task_id,
         memory=memory, on_progress=on_progress, model_editor=model_editor,
-        keep_ratio=keep_ratio)
+        keep_ratio=keep_ratio, analysis_tracks=request.analysis_tracks)
+    runtime.resume_delivery = resume
     handlers = runtime.handlers()
     if stage_handlers:
         handlers.update(dict(stage_handlers))
-    _prepare_memory(memory, task_id, src, mode, level)
+    _prepare_memory(memory, task_id, src, mode, level, request.metadata())
     backend = memory if resume or memory is None else _RecordingMemory(memory)
     run_signature = _run_signature(
         src, runtime.idx, mode, level, tracks, use_bgm,
         burn_subs, loudness_norm, workflow, model_editor=model_editor,
-        keep_ratio=keep_ratio)
+        keep_ratio=keep_ratio, analysis_tracks=request.analysis_tracks, output_dir=runtime.out_dir)
     task = workflow_engine.TaskSpec(
         task_id, os.path.abspath(src), workflow=workflow,
         mode=mode, level=level,
         metadata={"index_dir": runtime.idx, "output_dir": runtime.out_dir,
-                  "run_signature": run_signature,
+                  "run_signature": run_signature, "request": request.metadata(),
                   "keep_ratio": keep_ratio})
+    def reusable(stage, state):
+        if stage == "analyze" and (state.get("metadata") or {}).get("artifact_type") == "index":
+            # A different job can rebuild an index in the same source directory
+            # after this checkpoint was written. Validate the file, not just the job ID.
+            path = os.path.join(runtime.idx, "index.json")
+            return (not force_reindex and os.path.isfile(path) and
+                    indexer.index_freshness(path, src, analysis_tracks=request.analysis_tracks)["reusable"])
+        return delivered_files_present(stage, state)
+
     _set_task_status(memory, task_id, "running", "analyze")
     try:
-        execution = workflow_engine.SerialExecutor(handlers, backend).run(
+        execution = workflow_engine.SerialExecutor(handlers, backend, reusable=reusable).run(
             task, should_cancel=should_cancel)
+    except Exception:
+        _set_task_status(memory, task_id, "failed")
+        raise
     finally:
         runtime.close()
     if execution.status == "cancelled":
@@ -4313,15 +3320,19 @@ def run_one(src: str, level="medium", use_bgm=True, index_dir=None,
         _set_task_status(memory, task_id, "failed", execution.current_stage)
         raise RuntimeError("自动任务在 %s 阶段失败：%s" %
                            (execution.current_stage or "未知", execution.error or "未知错误"))
-    _set_task_status(memory, task_id, "completed", None)
+    def completed(payload):
+        _set_task_status(memory, task_id, "completed", None)
+        return payload
+
     if workflow == workflow_engine.ANALYSIS_ONLY:
         payload = execution.outputs["analyze"].payload or {}
-        return {"task_id": task_id, "workflow": workflow,
+        return completed({"task_id": task_id, "workflow": workflow,
                 "index_dir": payload.get("index_dir") or runtime.idx,
-                "stages": list(runtime.stages), "edit_mode": mode}
+                "stages": list(runtime.stages), "edit_mode": mode})
     if workflow == workflow_engine.PREMIERE_EDIT:
         transition = execution.outputs.get("transition")
         if transition is None or not isinstance(transition.payload, dict):
+            _set_task_status(memory, task_id, "failed", "transition")
             raise RuntimeError("PR 剪辑流程完成，但缺少导演定稿时间轴")
         previous = dict(transition.payload)
         spans = runtime.spans(previous.get("spans"))
@@ -4350,9 +3361,10 @@ def run_one(src: str, level="medium", use_bgm=True, index_dir=None,
         if degraded:
             result["director_degraded"] = degraded
             result["director_passed"] = False
-        return result
+        return completed(result)
     final = execution.outputs.get("finalize")
     if final is None or not isinstance(final.payload, dict):
+        _set_task_status(memory, task_id, "failed", "finalize")
         raise RuntimeError("自动任务完成，但缺少最终成果")
     payload = dict(final.payload)
     degraded = list(getattr(runtime, "_director_degraded", None) or [])
@@ -4364,13 +3376,7 @@ def run_one(src: str, level="medium", use_bgm=True, index_dir=None,
     if render_degraded:
         payload["render_degraded"] = render_degraded
         payload["review_passed"] = False
-    return payload
-
-
-def _median(spans):
-    import statistics
-    lens = [b - a for a, b in spans]
-    return statistics.median(lens) if lens else 0.0
+    return completed(payload)
 
 
 def main(argv=None):
@@ -4382,10 +3388,19 @@ def main(argv=None):
     ap.add_argument("--mode", default=edit_modes.DEFAULT_MODE,
                     choices=[key for key, _label, _desc in edit_modes.choices()],
                     help="剪辑专项模式")
+    ap.add_argument("--track", action="append", type=int, metavar="N",
+                    help="输出第 N 条源音轨（从 1 起，可重复）；默认沿用设置")
+    ap.add_argument("--analysis-track", action="append", type=int, metavar="N",
+                    help="用第 N 条源音轨分析（从 1 起，可重复）；默认跟随输出")
     ap.add_argument("--no-bgm", action="store_true")
     ap.add_argument("--reindex", action="store_true", help="强制重新分析")
     args = ap.parse_args(argv)
 
+    if any(t < 1 for t in (args.track or []) + (args.analysis_track or [])):
+        ap.error("音轨编号必须从 1 开始")
+    tracks = audio_selection.configured([t - 1 for t in args.track] if args.track else None)
+    analysis_tracks = ([t - 1 for t in args.analysis_track] if args.analysis_track
+                       else audio_selection.FOLLOW_OUTPUT)
     tgt = args.target
     if os.path.isdir(tgt):
         vids = [os.path.join(tgt, f) for f in os.listdir(tgt)
@@ -4398,8 +3413,8 @@ def main(argv=None):
         print("自动任务：", os.path.basename(v))
         try:
             run_one(v, level=args.level, keep_ratio=args.keep_percent,
-                    mode=args.mode, use_bgm=not args.no_bgm,
-                    on_log=print, force_reindex=args.reindex)
+                    mode=args.mode, use_bgm=not args.no_bgm, tracks=tracks,
+                    analysis_tracks=analysis_tracks, on_log=print, force_reindex=args.reindex)
             ok += 1
         except Exception as exc:  # noqa: BLE001
             print("失败：", exc)

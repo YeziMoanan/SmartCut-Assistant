@@ -2,8 +2,11 @@
 """新版对话框：音轨选择 + 给旧对话框套新外壳。"""
 from __future__ import annotations
 
-import json
-import os
+from pathlib import Path
+
+import audio_selection
+from memory_config import app_home
+import state_store
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -15,50 +18,20 @@ from product_info import PRODUCT_NAME
 from ui_widgets import Panel
 
 
-def _home() -> str:
-    return os.environ.get("SMARTCUT_HOME") or os.path.dirname(os.path.abspath(__file__))
-
-
-def _conf_path() -> str:
-    return os.path.join(_home(), "conf", "autocut.json")
-
-
-def load_render_conf() -> dict:
-    try:
-        import autocut
-        return autocut.load_conf()
-    except Exception:
-        try:
-            with open(_conf_path(), encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            return {"render": {}}
-
-
-def save_tracks(tracks) -> bool:
-    """把选中的音轨序号写进 conf/autocut.json（render.tracks）。"""
-    try:
-        import autocut
-        conf = autocut.load_conf()
-        conf.setdefault("render", {})["tracks"] = list(tracks) or None
-        p = _conf_path()
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        with open(p, "w", encoding="utf-8") as f:
-            json.dump(conf, f, ensure_ascii=False, indent=2)
-        return True
-    except Exception:
-        return False
-
-
 class AudioDialog(QDialog):
-    """音轨：每条带电平，勾选要保留的（混音输出）。"""
+    """Select source audio tracks globally or for just one queued file."""
 
-    def __init__(self, parent=None, src: str = ""):
+    def __init__(self, parent=None, src: str = "", *, item_tracks=None, per_item=False):
         super().__init__(parent)
         self.setWindowTitle("音轨 · " + PRODUCT_NAME)
         self.resize(640, 460)
         self.src = src
         self.levels = []
+        self.per_item = per_item
+        self.settings_path = Path(app_home(), "conf", "settings.json")
+        self.baseline = state_store.read(self.settings_path)
+        self.selection = (audio_selection.normalized(item_tracks)
+                          or audio_selection.from_settings(self.baseline))
         self._build()
         if src:
             self._probe()
@@ -126,11 +99,7 @@ class AudioDialog(QDialog):
         except Exception as exc:  # noqa: BLE001
             self.lbl_status.setText("读音轨失败：%s" % exc)
             return
-        try:
-            cur = (load_render_conf().get("render") or {}).get("tracks")
-        except Exception:
-            cur = None
-        keep = set(cur) if cur else None
+        keep = set(self.selection) if self.selection else None
         while self.rows_lay.count():
             it = self.rows_lay.takeAt(0)
             w = it.widget()
@@ -155,10 +124,14 @@ class AudioDialog(QDialog):
         if not picks:
             self.lbl_status.setText("至少要留一条音轨")
             return
-        if save_tracks(picks):
-            self.accept()
-        else:
-            self.lbl_status.setText("保存失败：写入 conf/autocut.json 出错")
+        if not self.per_item:
+            try:
+                state_store.patch(self.settings_path, {"autocut_tracks": ",".join(
+                    str(t + 1) for t in picks)}, baseline=self.baseline)
+            except (OSError, ValueError) as exc:
+                self.lbl_status.setText("音轨保存失败：%s" % exc)
+                return
+        self.accept()
 
 
 def apply_shell(dlg: QDialog, title: str, hint: str = "", size=(860, 620)):

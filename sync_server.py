@@ -29,6 +29,8 @@ import secrets
 import tempfile
 import threading
 import time
+import state_store
+import audio_selection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BASE = os.path.abspath(os.environ.get("SMARTCUT_HOME") or
@@ -45,7 +47,6 @@ PROBE_FILE = os.path.join(BASE, "工作目录", "pr_api_probe.txt")
 LOG_FILE = os.path.join(BASE, "工作目录", "sync_server.log")
 _LAST = {"key": None, "value": None}
 _SMART_EDIT_LOCK = threading.Lock()
-_SETTINGS_LOCK = threading.Lock()
 _TRANSCRIBE_LOCK = threading.Lock()
 _SMART_EDIT_JOB = {
     "status": "idle", "message": "", "logs": [], "progress": {},
@@ -156,20 +157,23 @@ def _normalise_audio_tracks(value):
             raise ValueError("音轨编号必须在 1 到 64 之间")
         if number not in tracks:
             tracks.append(number)
-    tracks.sort()
     return ",".join(str(number) for number in tracks)
 
 
 def load_pr_audio_settings():
     """Load the audio choice shared by SmartCut and the Premiere panel."""
     path = os.path.join(BASE, "conf", "settings.json")
+    notices = []
+    settings = _panel_audio_values(state_store.read(path, notify=notices.append))
+    if notices:
+        settings["storage_notice"] = " ".join(notices)
+    return settings
+
+
+def _panel_audio_values(data):
     try:
-        with open(path, encoding="utf-8") as handle:
-            data = json.load(handle) or {}
-    except (OSError, ValueError, TypeError):
-        data = {}
-    try:
-        tracks = _normalise_audio_tracks(data.get("autocut_tracks") or "")
+        selected = audio_selection.from_settings(data, home=BASE)
+        tracks = ",".join(str(t + 1) for t in selected or ())
     except ValueError:
         tracks = ""
     output_mode = str(data.get("pr_output_audio_mode") or "all").lower()
@@ -201,12 +205,11 @@ def save_pr_audio_settings(payload):
         raise ValueError("只保留所选轨时，至少填写一条音轨")
 
     path = os.path.join(BASE, "conf", "settings.json")
-    with _SETTINGS_LOCK:
-        try:
-            with open(path, encoding="utf-8") as handle:
-                data = json.load(handle) or {}
-        except (OSError, ValueError, TypeError):
-            data = {}
+    baseline = payload.get("baseline")
+    if baseline is not None and not isinstance(baseline, dict):
+        raise ValueError("面板设置快照无效，请重新读取")
+
+    def apply(data):
         import cut_strength
         if payload.get("keep_ratio") is not None:
             try:
@@ -218,30 +221,37 @@ def save_pr_audio_settings(payload):
             if not 0.15 <= requested <= 1.0:
                 raise ValueError("剪辑保留比例必须是 15% 到 100%")
             keep_ratio = cut_strength.normalize_ratio(requested)
-        else:
-            legacy_level = str(payload.get("cut_level") or
-                               data.get("cut_level") or "medium").lower()
+        elif payload.get("cut_level") is not None:
+            legacy_level = str(payload["cut_level"]).lower()
             keep_ratio = cut_strength.normalize_ratio(
                 cut_strength.LEGACY_KEEP_RATIO.get(legacy_level),
                 fallback=cut_strength.ratio_from_settings(data))
-        cut_level = cut_strength.level_for_ratio(keep_ratio)
-        data["autocut_tracks"] = tracks
-        data["pr_output_audio_mode"] = output_mode
-        data["cut_level"] = cut_level
-        data["keep_ratio"] = keep_ratio
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        temp = path + ".tmp.%d.%d" % (os.getpid(), threading.get_ident())
-        try:
-            with open(temp, "w", encoding="utf-8") as handle:
-                json.dump(data, handle, ensure_ascii=False, indent=2)
-                handle.write("\n")
-            os.replace(temp, path)
-        finally:
-            try:
-                os.remove(temp)
-            except FileNotFoundError:
-                pass
-    return load_pr_audio_settings()
+        else:
+            keep_ratio = cut_strength.ratio_from_settings(data)
+        current = _panel_audio_values(data)
+        wanted = {"tracks": tracks, "output_mode": output_mode, "keep_ratio": keep_ratio}
+        if baseline is not None:
+            # Unedited controls follow the current value. An edit which also
+            # changed on the desktop needs a fresh read, not last-writer-wins.
+            for key, value in wanted.items():
+                if key not in baseline:
+                    raise ValueError("面板设置快照不完整，请重新读取")
+                if value == baseline[key]:
+                    wanted[key] = current[key]
+                elif current[key] not in (baseline[key], value):
+                    raise state_store.StateConflict("设置已在桌面更改，请重新读取后再保存")
+        if wanted["output_mode"] == "selected" and not wanted["tracks"]:
+            raise ValueError("只保留所选轨时，至少填写一条音轨")
+        return {**data, "autocut_tracks": wanted["tracks"],
+                "pr_output_audio_mode": wanted["output_mode"],
+                "cut_level": cut_strength.level_for_ratio(wanted["keep_ratio"]),
+                "keep_ratio": wanted["keep_ratio"]}
+
+    notices = []
+    saved = _panel_audio_values(state_store.update(path, apply, notify=notices.append))
+    if notices:
+        saved["storage_notice"] = " ".join(notices)
+    return saved
 
 
 def _safe_project_stem(value):
@@ -398,9 +408,9 @@ def send_keys(spec, activate_timeline=True):
 def _read_index(index_dir):
     path = os.path.join(index_dir, "index.json")
     try:
-        with open(path, encoding="utf-8") as handle:
-            return json.load(handle)
-    except (OSError, ValueError):
+        return state_store.read(path, required=True, notify=_log)
+    except (OSError, ValueError) as exc:
+        _log("读取素材索引失败：%s" % exc)
         return None
 
 
@@ -448,11 +458,13 @@ def find_latest():
     source = str(data.get("source") or "")
     if not source or not os.path.isfile(source):
         return None
+    analysis = audio_selection.normalized(data.get("audio_stream_used")) or (0,)
     return {
         "source": source,
         "name": os.path.basename(source),
         "duration": round(float(data.get("duration") or 0.0), 3),
-        "track": int(data.get("audio_stream_used") or 0),
+        "track": analysis[0],  # compatibility with older panels
+        "analysis_tracks": list(analysis),
         "spans": [[round(float(a), 3), round(float(b), 3)] for a, b in spans],
         "count": len(spans),
         "plan": os.path.basename(path),
@@ -543,12 +555,12 @@ def find_index(source):
     for name in os.listdir(WORK):
         index_dir = os.path.join(WORK, name)
         path = os.path.join(index_dir, "index.json")
-        if not os.path.isfile(path):
-            continue
         try:
-            with open(path, encoding="utf-8") as handle:
-                data = json.load(handle)
-        except (OSError, ValueError):
+            data = state_store.read(path, required=True, notify=_log)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError) as exc:
+            _log("跳过无法读取的素材索引：%s" % exc)
             continue
         found = os.path.normcase(os.path.abspath(str(data.get("source") or "")))
         if found and found == target:
@@ -590,7 +602,8 @@ SUB_DIR = os.path.join(BASE, "工作目录", "序列字幕")
 
 def _asr_wav(src, out_wav, start, end, track=0):
     """从素材里截一段音频出来（时间轴片段 = 素材 in~out）。"""
-    ffmpeg = os.path.join(BASE, "bin", "ffmpeg.exe")
+    from media_tools import resolve_tools
+    ffmpeg = resolve_tools().ffmpeg
     cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y"]
     if start:
         cmd += ["-ss", "%.3f" % start]
@@ -636,7 +649,7 @@ def _selected_transcription_tracks(sequence, settings=None):
         if missing:
             raise ValueError("所选音轨不在当前序列：%s" %
                              ", ".join("A%d" % track for track in missing))
-        return sorted(set(configured))
+        return list(dict.fromkeys(configured))
 
     muted = {
         int(row.get("track") or 0): row.get("muted")
@@ -1798,6 +1811,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 payload = json.loads(raw)
                 saved = save_pr_audio_settings(payload)
+            except state_store.StateConflict as exc:
+                return self._send({"ok": False, "error": str(exc)}, 409)
             except (ValueError, TypeError, OSError) as exc:
                 return self._send({"ok": False, "error": str(exc)}, 400)
             _log("EDIT_SETTINGS keep=%.0f%% strategy=%s tracks=%s output=%s" %

@@ -469,14 +469,15 @@ def analyze_audio_tracks(tracks, sample_rate, spans, words=None):
 
 
 def extract_audio_window(source, output, start, end, audio_stream=None,
-                         sample_rate=16000, ffmpeg="ffmpeg"):
+                         sample_rate=16000, ffmpeg=None):
     """提取导演要听的真实 PCM 窗口；Windows 下不创建控制台窗口。"""
     start, end = max(0.0, _finite(start)), _finite(end)
     if end <= start:
         raise ValueError("音频窗口结束时间必须晚于开始时间")
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
-    command = [str(ffmpeg), "-hide_banner", "-loglevel", "error", "-y",
+    from media_tools import resolve_tools
+    command = [str(ffmpeg or resolve_tools().ffmpeg), "-hide_banner", "-loglevel", "error", "-y",
                "-ss", "%.6f" % start, "-t", "%.6f" % (end - start),
                "-i", str(source)]
     if audio_stream is not None:

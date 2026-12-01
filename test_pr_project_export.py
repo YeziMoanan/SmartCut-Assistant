@@ -386,8 +386,8 @@ class PremiereAudioSettingsTests(unittest.TestCase):
                     "tracks": "3，2,3", "output_mode": "selected"})
                 with open(path, encoding="utf-8") as handle:
                     raw = json.load(handle)
-        self.assertEqual("2,3", saved["tracks"])
-        self.assertEqual([2, 3], saved["track_numbers"])
+        self.assertEqual("3,2", saved["tracks"])
+        self.assertEqual([3, 2], saved["track_numbers"])
         self.assertEqual("selected", saved["output_mode"])
         self.assertEqual("heavy", saved["cut_level"])
         self.assertAlmostEqual(0.45, saved["keep_ratio"])
@@ -406,6 +406,25 @@ class PremiereAudioSettingsTests(unittest.TestCase):
         self.assertEqual("medium", saved["cut_level"])
         self.assertAlmostEqual(0.62, saved["keep_ratio"])
         self.assertEqual(62, saved["keep_percent"])
+
+    def test_stale_panel_does_not_restore_a_desktop_ratio(self):
+        import state_store
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(sync_server, "BASE", root):
+            path = os.path.join(root, "conf", "settings.json")
+            initial = sync_server.load_pr_audio_settings()
+            state_store.patch(path, {"keep_ratio": 0.62})
+            saved = sync_server.save_pr_audio_settings({
+                "tracks": "2", "output_mode": "all", "baseline": initial,
+                "keep_ratio": initial["keep_ratio"],
+            })
+            self.assertEqual(0.62, saved["keep_ratio"])
+            with self.assertRaises(state_store.StateConflict):
+                sync_server.save_pr_audio_settings({
+                    "tracks": "2", "output_mode": "all", "baseline": initial,
+                    "keep_ratio": 0.93,
+                })
+            self.assertEqual(0.62, state_store.read(path)["keep_ratio"])
+            self.assertEqual("2", state_store.read(path)["autocut_tracks"])
 
     def test_selected_output_requires_at_least_one_track(self):
         with self.assertRaisesRegex(ValueError, "至少填写一条音轨"):

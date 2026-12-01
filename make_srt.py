@@ -46,7 +46,8 @@ def _srt_time(seconds: float) -> str:
 def extract_audio(src: str, out_wav: str, track: int = 0,
                   start: float = 0.0, end: float = 0.0) -> str:
     """提取音频；给了 start/end 就只取那一段（对应序列引用的素材区间）。"""
-    ffmpeg = os.path.join(BASE, "bin", "ffmpeg.exe")
+    from media_tools import resolve_tools
+    ffmpeg = resolve_tools().ffmpeg
     cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y"]
     if start:
         cmd += ["-ss", "%.3f" % start]

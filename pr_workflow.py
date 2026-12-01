@@ -150,15 +150,11 @@ def selected_audio_tracks(sequence, source, base_dir=None):
     output_mode = "all"
     if base_dir:
         path = os.path.join(base_dir, "conf", "settings.json")
-        try:
-            with open(path, encoding="utf-8") as handle:
-                settings = json.load(handle) or {}
-            raw = str(settings.get("autocut_tracks") or "")
-            configured = [int(value.strip()) - 1 for value in raw.replace("，", ",").split(",")
-                          if value.strip().isdigit() and int(value.strip()) > 0]
-            output_mode = str(settings.get("pr_output_audio_mode") or "all").lower()
-        except (OSError, TypeError, ValueError):
-            configured = []
+        import state_store
+        settings = state_store.read(path)
+        import audio_selection
+        configured = list(audio_selection.from_settings(settings, home=base_dir) or [])
+        output_mode = str(settings.get("pr_output_audio_mode") or "all").lower()
     if configured:
         # An explicit source-stream choice is authoritative even when the
         # corresponding PR destination track is muted.  The model validates
@@ -236,11 +232,8 @@ def operations_for_ranges(ranges, video_clips):
 
 def _settings(base_dir):
     path = os.path.join(base_dir, "conf", "settings.json")
-    try:
-        with open(path, encoding="utf-8") as handle:
-            data = json.load(handle) or {}
-    except (OSError, ValueError):
-        data = {}
+    import state_store
+    data = state_store.read(path)
     import cut_strength
     keep_ratio = cut_strength.ratio_from_settings(data)
     level = cut_strength.level_for_ratio(keep_ratio)
@@ -249,12 +242,8 @@ def _settings(base_dir):
 
 def _audio_output_mode(base_dir):
     path = os.path.join(base_dir, "conf", "settings.json")
-    try:
-        with open(path, encoding="utf-8") as handle:
-            value = str((json.load(handle) or {}).get(
-                "pr_output_audio_mode") or "all").lower()
-    except (OSError, ValueError, TypeError):
-        value = "all"
+    import state_store
+    value = str(state_store.read(path).get("pr_output_audio_mode") or "all").lower()
     return value if value in ("all", "selected") else "all"
 
 

@@ -129,7 +129,8 @@ def plan(data, batch=40, ctx=5, on_log=print, model=None):
 
 
 def apply(index_path, batch=40, on_log=print):
-    data = json.load(open(index_path, encoding="utf-8"))
+    import state_store
+    data, revision = state_store.read(index_path, required=True, revision=True)
     spans = plan(data, batch=batch, on_log=on_log)
     if not spans:
         on_log("模型没给出结果，未写入")
@@ -140,8 +141,7 @@ def apply(index_path, batch=40, on_log=print):
                              "kept_minutes": round(sum(b - a for a, b in spans) / 60, 1)}
     from llm_gateway import backend_signature
     data["director_info"]["backend_signature"] = backend_signature()
-    json.dump(data, open(index_path, "w", encoding="utf-8"),
-              ensure_ascii=False, indent=1)
+    state_store.replace(index_path, data, expected=revision)
     on_log("已写入 director：%d 段，共 %.1f 分钟"
            % (len(spans), data["director_info"]["kept_minutes"]))
     return len(spans)

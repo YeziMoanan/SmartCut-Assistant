@@ -38,6 +38,8 @@ import tempfile
 import numpy as np
 
 import audio_evidence_cache
+import audio_selection
+import state_store
 import media_identity
 import llm_gateway
 from memory_config import app_home
@@ -47,11 +49,6 @@ from memory_config import app_home
 os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
-
-try:
-    import _av_compat  # noqa: F401  修 faster-whisper 与新版 PyAV 的参数不兼容
-except Exception:  # noqa: BLE001
-    pass
 
 try:
     import tagger
@@ -134,7 +131,8 @@ def _asr_profile_freshness(index_data):
     return None
 
 
-def index_freshness(index_data, source: str, *, index_path: str | None = None) -> dict:
+def index_freshness(index_data, source: str, *, index_path: str | None = None,
+                    analysis_tracks=audio_selection.FOLLOW_OUTPUT) -> dict:
     """Explain whether an existing neutral index still belongs to ``source``.
 
     New indexes carry a sampled source identity.  Legacy indexes can only be
@@ -145,8 +143,7 @@ def index_freshness(index_data, source: str, *, index_path: str | None = None) -
     if isinstance(index_data, (str, os.PathLike)):
         index_path = os.path.abspath(os.fspath(index_data))
         try:
-            with open(index_path, encoding="utf-8") as handle:
-                index_data = json.load(handle)
+            index_data = state_store.read(index_path, required=True)
         except (OSError, ValueError, TypeError) as exc:
             return {"reusable": False, "legacy": False,
                     "reason": "index_unreadable", "error": str(exc)[:200]}
@@ -171,6 +168,16 @@ def index_freshness(index_data, source: str, *, index_path: str | None = None) -
     asr_stale = _asr_profile_freshness(index_data)
     if asr_stale:
         return {"reusable": False, "legacy": False, "reason": asr_stale}
+
+    if analysis_tracks is not audio_selection.FOLLOW_OUTPUT:
+        requested = audio_selection.normalized(analysis_tracks)
+        # A pre-migration index cannot tell an explicit mix from auto-detected speech.
+        if "analysis_tracks_requested" not in index_data:
+            return {"reusable": False, "legacy": True, "reason": "analysis_tracks_unknown"}
+        else:
+            recorded = index_data["analysis_tracks_requested"]
+            if recorded != (list(requested) if requested else None):
+                return {"reusable": False, "legacy": False, "reason": "analysis_tracks_changed"}
 
     saved_identity = index_data.get("source_identity")
     if isinstance(saved_identity, dict):
@@ -240,29 +247,8 @@ def hwaccel_args(prefer="cuda"):
 
 
 def find_ffmpeg() -> str:
-    # PyInstaller 模块位于 ``_internal``，但 ffmpeg 按产品设计放在 EXE
-    # 根目录的 ``bin``。源码运行时 BASE_DIR 就是安装根；打包运行时则必须
-    # 优先尊重 app_main 传入的 SMARTCUT_HOME，并兼容 EXE 所在目录。
-    roots = []
-    for value in (
-            os.environ.get("SMARTCUT_HOME"),
-            os.path.dirname(os.path.abspath(sys.executable or "")),
-            BASE_DIR):
-        value = os.path.abspath(value) if value else ""
-        if value and value not in roots:
-            roots.append(value)
-    candidates = [os.path.join(root, "bin", "ffmpeg.exe")
-                  for root in roots]
-    candidates.append(os.path.join(
-        BASE_DIR, "..", "video-roughcut", "bin", "ffmpeg.exe"))
-    for c in candidates:
-        c = os.path.abspath(c)
-        if os.path.isfile(c):
-            return c
-    found = shutil.which("ffmpeg")
-    if found:
-        return found
-    raise FileNotFoundError("找不到 ffmpeg：请把 bin\\ffmpeg.exe 放进程序目录。")
+    from media_tools import resolve_tools
+    return resolve_tools().ffmpeg
 
 
 def _run(cmd, **kw):
@@ -280,67 +266,48 @@ def _text(data: bytes) -> str:
     return data.decode("utf-8", errors="replace")
 
 
-_DUR_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
-_SIZE_RE = re.compile(r"Video:.*?,\s*(\d+)x(\d+)")
-_FPS_RE = re.compile(r"([\d.]+)\s+fps")
-_STREAM_RE = re.compile(r"Stream #\d+:(\d+)(?:\[[^\]]*\])?(?:\([^)]*\))?:\s*(Video|Audio|Subtitle|Data):\s*([^,\s]+)")
-_CH_RE = re.compile(r"(\d+) channels|,\s*(mono|stereo|quad|5\.1|7\.1)")
-_SR_RE = re.compile(r"(\d+)\s*Hz")
-
-
 def probe_streams(path: str) -> dict:
-    """
-    解析 ffmpeg -i 的输出，列出**每一条**音轨和视频轨。
+    """List streams by type/ordinal using ffprobe JSON (including rational frame rates)."""
+    from fractions import Fraction
+    from media_tools import resolve_tools
+    probe = resolve_tools().ffprobe
+    result = _run([probe, "-v", "error", "-show_format", "-show_streams",
+                   "-of", "json", os.fspath(path)], timeout=60)
+    if result.returncode:
+        raise ValueError("无法读取素材：%s" % (_text(result.stderr)[-500:] or path))
+    try:
+        raw = json.loads(result.stdout)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("ffprobe 返回了无效的素材信息") from exc
 
-    OBS 多轨录像里，音轨 1 常常是游戏声、音轨 2 才是麦克风。
-    ffmpeg 默认只取第一条，所以必须自己列出来让用户选。
-    """
-    p = _run([find_ffmpeg(), "-hide_banner", "-i", path])
-    text = _text(p.stderr)
-
-    info = {
-        "duration": 0.0, "has_video": False, "has_audio": False,
-        "width": 0, "height": 0, "fps": 0.0, "video_codec": "",
-        "audio_streams": [], "video_streams": [],
-    }
-    m = _DUR_RE.search(text)
-    if m:
-        info["duration"] = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
-
-    for line in text.splitlines():
-        s = line.strip()
-        m = _STREAM_RE.search(s)
-        if not m:
-            continue
-        idx, kind, codec = int(m.group(1)), m.group(2), m.group(3).strip()
-        if kind == "Audio":
-            ch = _CH_RE.search(s)
-            sr = _SR_RE.search(s)
-            channels = 0
-            if ch:
-                channels = int(ch.group(1)) if ch.group(1) else {
-                    "mono": 1, "stereo": 2, "quad": 4, "5.1": 6, "7.1": 8,
-                }.get(ch.group(2) or "", 0)
-            ordinal = len(info["audio_streams"])      # 第几条音轨（给 -map 0:a:N 用）
-            info["audio_streams"].append({
-                "index": idx, "ordinal": ordinal, "codec": codec, "channels": channels,
-                "sample_rate": int(sr.group(1)) if sr else 0,
-                "label": _track_label(ordinal, codec, channels, int(sr.group(1)) if sr else 0),
-            })
-        elif kind == "Video":
-            if not info["video_codec"]:
-                info["video_codec"] = codec
-            info["video_streams"].append({"index": idx, "codec": codec})
-
-    m = _SIZE_RE.search(text)
-    if m:
-        info["width"], info["height"] = int(m.group(1)), int(m.group(2))
-    m = _FPS_RE.search(text)
-    if m:
+    def number(value):
         try:
-            info["fps"] = float(m.group(1))
-        except ValueError:
-            pass
+            return float(Fraction(str(value)))
+        except (ValueError, ZeroDivisionError):
+            return 0.0
+
+    info = {"duration": number((raw.get("format") or {}).get("duration")),
+            "width": 0, "height": 0, "fps": 0.0, "video_codec": "",
+            "audio_streams": [], "video_streams": []}
+    for stream in raw.get("streams") or ():
+        idx, codec = int(stream["index"]), str(stream.get("codec_name") or "")
+        if stream.get("codec_type") == "audio":
+            ordinal = len(info["audio_streams"])
+            channels = int(number(stream.get("channels")))
+            rate = int(number(stream.get("sample_rate")))
+            info["audio_streams"].append({
+                "ordinal": ordinal, "index": idx, "codec": codec, "channels": channels,
+                "sample_rate": rate, "label": _track_label(ordinal, codec, channels, rate)})
+        elif stream.get("codec_type") == "video":
+            if not info["video_streams"]:
+                info.update(video_codec=codec, width=int(number(stream.get("width"))),
+                            height=int(number(stream.get("height"))),
+                            fps=number(stream.get("avg_frame_rate")) or
+                            number(stream.get("r_frame_rate")))
+            info["video_streams"].append({"index": idx, "codec": codec})
+    if not info["duration"]:
+        info["duration"] = max((number(s.get("duration"))
+                                for s in raw.get("streams") or ()), default=0.0)
     info["has_video"] = bool(info["video_streams"])
     info["has_audio"] = bool(info["audio_streams"])
     return info
@@ -2982,29 +2949,6 @@ def repair_suspected_alignment(text_segs, audio,
     return text_segs
 
 
-def _atomic_write_bytes(path, payload):
-    folder = os.path.dirname(os.path.abspath(path))
-    os.makedirs(folder, exist_ok=True)
-    fd, temp_path = tempfile.mkstemp(prefix=".index-repair-", suffix=".tmp",
-                                     dir=folder)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp_path, path)
-    finally:
-        try:
-            os.remove(temp_path)
-        except FileNotFoundError:
-            pass
-
-
-def _atomic_write_index_json(path, data):
-    body = json.dumps(data, ensure_ascii=False, indent=1).encode("utf-8")
-    _atomic_write_bytes(path, body)
-
-
 def _delivery_repair_targets(data):
     """Return locally repairable evidence rows, latest source time first."""
     targets = []
@@ -3459,9 +3403,7 @@ def repair_low_confidence_before_delivery(index_dir, log=print, model_size=None,
     index_path = (os.path.join(os.fspath(index_dir), "index.json")
                   if os.path.isdir(index_dir) else os.path.abspath(os.fspath(index_dir)))
     index_folder = os.path.dirname(index_path)
-    with open(index_path, "rb") as handle:
-        original_bytes = handle.read()
-    data = json.loads(original_bytes.decode("utf-8-sig"))
+    data, original_bytes = state_store.snapshot(index_path, required=True, notify=log)
     if not isinstance(data, dict):
         raise RuntimeError("字幕索引结构无效，不能执行低置信词局部重听")
     if len(data.get("segments") or []) != len(data.get("segment_evidence") or []):
@@ -3661,11 +3603,7 @@ def repair_low_confidence_before_delivery(index_dir, log=print, model_size=None,
         handle.write(original_bytes)
         handle.flush()
         os.fsync(handle.fileno())
-    try:
-        _atomic_write_index_json(index_path, candidate)
-    except Exception:
-        _atomic_write_bytes(index_path, original_bytes)
-        raise
+    state_store.replace(index_path, candidate, expected=state_store.revision_of(original_bytes), notify=log)
     # Review metadata does not change the subtitle text or timing.  Keep the
     # expensive full-film semantic proofreading cache when both local decodes
     # merely confirmed/disagreed with the original.  Only a committed ASR text
@@ -3705,9 +3643,7 @@ def repair_index_before_delivery(index_dir, log=print, max_attempts=2,
                   if os.path.isdir(index_dir) else os.path.abspath(os.fspath(index_dir)))
     index_folder = os.path.dirname(index_path)
     try:
-        with open(index_path, "rb") as handle:
-            original_bytes = handle.read()
-        original = json.loads(original_bytes.decode("utf-8-sig"))
+        original, original_bytes = state_store.snapshot(index_path, required=True, notify=log)
     except (OSError, ValueError, TypeError) as exc:
         raise RuntimeError("字幕索引无法读取，不能执行交付前自动修复：%s" % exc) from exc
     if not isinstance(original, dict):
@@ -3847,16 +3783,10 @@ def repair_index_before_delivery(index_dir, log=print, max_attempts=2,
             handle.write(original_bytes)
             handle.flush()
             os.fsync(handle.fileno())
-        try:
-            _atomic_write_index_json(index_path, candidate)
-            with open(index_path, encoding="utf-8") as handle:
-                verified = json.load(handle)
-            readback_issues = subtitle_quality.alignment_issues(verified)
-            if readback_issues:
-                raise RuntimeError("写回后字幕时间轴复检失败")
-        except Exception:
-            _atomic_write_bytes(index_path, original_bytes)
-            raise
+        # Validation and alignment checks above apply to this candidate. Publish only
+        # if no writer changed its input during the (potentially long) repairs.
+        state_store.replace(index_path, candidate, expected=state_store.revision_of(original_bytes),
+                            notify=log)
         for name in (subtitle_quality.CACHE_NAME, subtitle_quality.REPORT_NAME):
             try:
                 os.remove(os.path.join(index_folder, name))
@@ -4518,7 +4448,7 @@ class IndexCancelled(Exception):
 
 def index_video(path: str, out_dir: str, model_size: str | None = "",
                 models_dir: str | None = None, frame_step: float = 1.0,
-                audio_stream: int | None = None, on_status=None,
+                audio_stream: int | list[int] | tuple[int, ...] | None = None, on_status=None,
                 on_progress=None, should_stop=None) -> dict:
     import time as _time
     if model_size == "":
@@ -4560,6 +4490,8 @@ def index_video(path: str, out_dir: str, model_size: str | None = "",
     pg(None, 0.0)
     st(f"读取素材信息：{os.path.basename(path)}")
     _stop_check("开始")
+    _index_path = os.path.join(os.path.abspath(out_dir), "index.json")
+    index_revision = state_store.read(_index_path, revision=True, notify=st)[1]
     info = probe_streams(path)
     if info["duration"] <= 0:
         raise ValueError("读不出时长，可能不是有效的视频文件。")
@@ -4568,6 +4500,13 @@ def index_video(path: str, out_dir: str, model_size: str | None = "",
     source_identity_at_start = media_identity.source_identity(path)
 
     streams = info["audio_streams"]
+    requested_tracks = audio_selection.normalized(audio_stream)
+    if requested_tracks:
+        available = {int(stream["ordinal"]) for stream in streams}
+        missing = [str(t + 1) for t in requested_tracks if t not in available]
+        if missing:
+            raise ValueError("素材中不存在所选音轨：" + "、".join(missing))
+    audio_stream = audio_selection.for_index(requested_tracks)
     # Premiere-style media indexing: decode each relevant source stream once,
     # then let VAD, ASR, the editor and the director read aligned PCM windows
     # from the same index directory.  If the cache directory itself is not
@@ -5176,6 +5115,7 @@ def index_video(path: str, out_dir: str, model_size: str | None = "",
         "video_codec": info["video_codec"],
         "audio_streams": streams,
         "audio_stream_used": audio_stream,
+        "analysis_tracks_requested": list(requested_tracks) if requested_tracks else None,
         "track_kinds": _track_kinds,
         "speech_tracks": [t for t, v in (_track_kinds or {}).items()
                           if v.get("kind") == "speech"],
@@ -5247,9 +5187,7 @@ def index_video(path: str, out_dir: str, model_size: str | None = "",
     if not media_identity.matches(source_identity_at_start,
                                   current_source_identity):
         raise RuntimeError("分析期间素材发生变化；已拒绝保存过期索引，请重新分析。")
-    _index_path = os.path.join(out_dir, "index.json")
-    with open(_index_path, "w", encoding="utf-8") as f:
-        json.dump(result, f, ensure_ascii=False, indent=1)
+    state_store.replace(_index_path, result, expected=index_revision, notify=st)
 
     # 分析阶段保持中立：只解析、切片、打标签和提取特征。
     # 剧本、力度取舍、导演初剪与审片全部由后续“智能剪辑”阶段执行。
@@ -5305,7 +5243,8 @@ def main(argv=None):
             on_status=lambda m: print("[索引]", m),
         )
         n_hi = sum(1 for c in res["cards"] if c["highlight"])
-        print(f"用了 {res.get('audio_stream_used', 0) + 1} 号音轨，"
+        used = "、".join(str(t + 1) for t in _audio_track_ids(res.get("audio_stream_used")))
+        print(f"用了 {used} 号音轨，"
               f"卡片 {len(res['cards'])} 张，其中音量高光 {n_hi} 张，"
               f"总时长 {tc(res['duration'])}")
     return 0

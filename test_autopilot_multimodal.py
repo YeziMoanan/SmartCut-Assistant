@@ -8,6 +8,7 @@ from unittest import mock
 import autopilot
 import edit_plan
 import workflow_engine
+from workflow_delivery import _review_dir
 
 
 class FakeCache:
@@ -313,14 +314,25 @@ class AutopilotMultimodalTests(unittest.TestCase):
                 handle.write(b"video")
             return {"minutes": 0.02, "timeline": []}
 
+        def mix(_source, *, out_path, **_kwargs):
+            with open(out_path, "wb") as handle:
+                handle.write(b"video-with-music")
+            return {"track": "test.wav"}
+
         with mock.patch.object(autopilot.autocut, "load_index", return_value=self.data), \
                 mock.patch.object(autopilot.autocut, "render", side_effect=fake_render), \
+                mock.patch.object(autopilot.bgm_mod, "attach", side_effect=mix), \
+                mock.patch("rendered_output_qc.review_rendered_output") as review, \
                 mock.patch.object(autopilot.bgm_mod, "load_conf", return_value={}):
             result = self.runtime.renderer(self._context(
                 "renderer", {"transition": workflow_engine.StageResult(
                     "TASK-MM.TRANSITION-V2", previous)}))
         self.assertEqual(plan["plan_sha256"], captured["seed"])
-        self.assertTrue(os.path.isfile(result.payload["out"]))
+        review.assert_not_called()
+        self.assertEqual("mixed", result.payload["bgm_result"]["status"])
+        self.assertEqual("disabled", result.payload["rendered_output_qc"]["status"])
+        with open(result.payload["out"], "rb") as handle:
+            self.assertEqual(b"video-with-music", handle.read())
 
     def test_renderer_blocks_delivery_when_actual_output_review_fails(self):
         self.runtime._strict_director = mock.Mock(return_value=True)
@@ -414,6 +426,11 @@ class AutopilotMultimodalTests(unittest.TestCase):
         rework = mock.Mock(return_value=1)
         self.runtime.reinforce_director_learning = reinforcement
         self.runtime.record_director_rework = rework
+        def mix(_source, *, out_path, **_kwargs):
+            with open(out_path, "wb") as handle:
+                handle.write(b"mixed-video")
+            return {"track": "music.wav", "start": 0.0, "len": 1.0}
+
         with mock.patch.object(autopilot.autocut, "load_index",
                                return_value=self.data), \
                 mock.patch.object(autopilot.autocut, "render",
@@ -422,12 +439,7 @@ class AutopilotMultimodalTests(unittest.TestCase):
                                   return_value={}), \
                 mock.patch("rendered_output_qc.review_rendered_output",
                            side_effect=[clean, failed_after_bgm]) as review, \
-                mock.patch("bgm.attach", return_value={
-                    "track": "music.wav", "start": 0.0, "len": 1.0
-                }) as attach, \
-                mock.patch.object(
-                    autopilot, "_atomic_write_json",
-                    wraps=autopilot._atomic_write_json) as atomic_write:
+                mock.patch("bgm.attach", side_effect=mix) as attach:
             with self.assertRaises(autopilot.RenderedOutputReviewFailed):
                 self.runtime.renderer(self._context(
                     "renderer", {"transition": workflow_engine.StageResult(
@@ -437,10 +449,9 @@ class AutopilotMultimodalTests(unittest.TestCase):
         reinforcement.assert_called_once()
         self.assertFalse(reinforcement.call_args.args[2])
         rework.assert_called_once()
-        self.assertGreaterEqual(atomic_write.call_count, 2)
 
         report_path = os.path.join(
-            self.idx, "rendered_output_qc", plan["plan_sha256"][:16],
+            _review_dir(self.idx, self.runtime.task_id, plan["plan_sha256"]),
             "rendered_output_qc.json")
         self.assertTrue(os.path.isfile(report_path))
         with open(report_path, encoding="utf-8") as handle:
@@ -455,6 +466,31 @@ class AutopilotMultimodalTests(unittest.TestCase):
         report_dir = os.path.dirname(report_path)
         self.assertFalse([name for name in os.listdir(report_dir)
                           if name.endswith(".tmp")])
+
+    def test_mixed_audio_reviewer_exception_follows_strict_and_degraded_gates(self):
+        self.runtime.reinforce_director_learning = mock.Mock(return_value={"status": "skipped"})
+        self.runtime.record_director_rework = mock.Mock()
+        previously_clean = {"passed": True, "score": 100}
+        for strict in (False, True):
+            with self.subTest(strict=strict), mock.patch.object(self.runtime, "_strict_director", return_value=strict), \
+                    mock.patch("rendered_output_qc.review_rendered_output", side_effect=OSError("audio unreadable")):
+                report_path = os.path.join(self.idx, "post-bgm-%s.json" % strict)
+                def review():
+                    return self.runtime._review_mixed_audio(self.source, self.idx, {}, {}, self.data,
+                                                           previously_clean, report_path, {"track": "test.wav"})
+                if strict:
+                    with self.assertRaises(autopilot.RenderedOutputReviewFailed):
+                        review()
+                else:
+                    self.assertFalse(review()["passed"])
+                    self.assertTrue(self.runtime._render_degraded)
+                with open(report_path, encoding="utf-8") as handle:
+                    saved = json.load(handle)
+                self.assertFalse(saved["passed"])
+                self.assertEqual("audio unreadable", saved["review_error"])
+                self.assertEqual("post_bgm", saved["failure_phase"])
+                self.assertEqual(strict, saved["delivery_blocked"])
+                self.assertTrue(saved["pre_bgm"]["passed"])
 
     def test_atomic_qc_write_preserves_previous_report_on_failure(self):
         path = os.path.join(self.tmp.name, "qc", "report.json")
@@ -701,12 +737,12 @@ class AutopilotMultimodalTests(unittest.TestCase):
 
     def test_director_progress_ui_displays_current_ratio_and_reopened_issues(self):
         from types import SimpleNamespace
-        import ui_main_v2
+        import ui_main
 
         view = SimpleNamespace(
             status=mock.Mock(), _cut_progress_fraction=0.8,
             _cancel_cut=lambda: None)
-        ui_main_v2.MainWindowV2._on_cut_progress(view, {
+        ui_main.MainWindow._on_cut_progress(view, {
             "stage": "director", "total": 10, "resolved": 5,
             "remaining": 5, "fraction": 0.5, "round": 24,
             "reopened": 3, "message": "重新复听问题位置",
@@ -831,6 +867,14 @@ class AutopilotMultimodalTests(unittest.TestCase):
         self.assertEqual("penalized", report["learning_reinforcement"]["status"])
         self.assertEqual("failed-word-edge", report["findings"][0]["id"])
         self.assertEqual(0, result.payload["learning_reinforcement"]["rewarded"])
+        # A new process has no in-memory warnings; the persisted renderer
+        # checkpoint must still mark the existing delivery as needing review.
+        self.runtime._render_degraded = []
+        with mock.patch.object(autopilot.autocut, "load_index", return_value=self.data), \
+                mock.patch.object(autopilot.autocut, "export_subs", return_value={}):
+            final = self.runtime.finalize(self._context("finalize", {"renderer": result})).payload
+        self.assertEqual("pre_bgm", final["render_degraded"][0]["phase"])
+        self.assertFalse(final["review_passed"])
 
 
 if __name__ == "__main__":

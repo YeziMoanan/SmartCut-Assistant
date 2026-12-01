@@ -89,7 +89,7 @@ class AutopilotWorkflowTests(unittest.TestCase):
         signature = autopilot._run_signature(
             self.src, os.path.join(self.tmp.name, "source_索引"),
             "gameplay", "medium", None, True, False, None,
-            workflow_engine.FULL_AUTO)
+            workflow_engine.FULL_AUTO, output_dir=self.tmp.name)
         memory.record_stage_state(
             "TASK-RESUME", "analyze", "completed",
             output_artifact_id="TASK-RESUME.INDEX-V1",

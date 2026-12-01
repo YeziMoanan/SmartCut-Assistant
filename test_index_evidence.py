@@ -62,20 +62,24 @@ class IndexEvidenceTests(unittest.TestCase):
                          index._timing_alignment_flags(
                              {}, "请不吝点", 1.0, 3.8, high_confidence))
 
-    def test_find_ffmpeg_uses_install_home_when_module_is_bundled(self):
-        with tempfile.TemporaryDirectory() as home, \
-                tempfile.TemporaryDirectory() as bundle:
-            bin_dir = os.path.join(home, "bin")
-            os.makedirs(bin_dir)
-            expected = os.path.join(bin_dir, "ffmpeg.exe")
-            with open(expected, "wb") as handle:
-                handle.write(b"")
-            with mock.patch.dict(
-                    os.environ, {"SMARTCUT_HOME": home}, clear=False), \
-                    mock.patch.object(index, "BASE_DIR", bundle), \
-                    mock.patch.object(index.shutil, "which", return_value=None):
-                actual = index.find_ffmpeg()
-        self.assertEqual(os.path.normcase(actual), os.path.normcase(expected))
+    def test_probe_uses_external_ffprobe_and_preserves_audio_ordinals(self):
+        import media_tools
+        pair = media_tools.MediaTools("external/ffmpeg", "external/ffprobe", "test")
+        metadata = {"format": {"duration": "13.75"}, "streams": [
+            {"index": 0, "codec_type": "video", "codec_name": "h264",
+             "width": 320, "height": 180, "avg_frame_rate": "30000/1001"},
+            {"index": 2, "codec_type": "audio", "codec_name": "aac", "channels": 2,
+             "sample_rate": "48000"},
+            {"index": 4, "codec_type": "audio", "codec_name": "opus", "channels": 1}]}
+        result = SimpleNamespace(returncode=0, stdout=json.dumps(metadata).encode())
+        with mock.patch.object(media_tools, "resolve_tools", return_value=pair), \
+                mock.patch.object(index, "_run", return_value=result) as launch:
+            info = index.probe_streams("中文 空格.mp4")
+        self.assertEqual("external/ffprobe", launch.call_args.args[0][0])
+        self.assertEqual([(2, 0), (4, 1)],
+                         [(s["index"], s["ordinal"]) for s in info["audio_streams"]])
+        self.assertEqual(30000 / 1001, info["fps"])
+        self.assertEqual(13.75, info["duration"])
 
     def test_split_preserves_exact_words_confidence_origin_and_track(self):
         seg = SimpleNamespace(

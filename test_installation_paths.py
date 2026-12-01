@@ -148,9 +148,12 @@ class InstallationPathTests(unittest.TestCase):
                 kb.mkdir()
                 bundle = Path(home, "_internal")
                 bundle.mkdir()
-                binary = Path(home, "bin", "ffmpeg.exe")
-                binary.parent.mkdir()
-                binary.touch()
+                external = Path(home, "external-tools")
+                external.mkdir()
+                for name in ("ffmpeg", "ffprobe"):
+                    tool = external / (name + (".exe" if os.name == "nt" else ""))
+                    tool.touch()
+                    tool.chmod(0o755)
                 settings = {
                     "decision.json": {"candidate_rank": {"semantic": 0.123}},
                     "spec_manifest.json": {"installed_marker": "manifest"},
@@ -159,7 +162,7 @@ class InstallationPathTests(unittest.TestCase):
                     "subtitle_styles.json": {"installed": {"size": 74}},
                     "cut_value.json": {"w": {"const": 0.321}},
                     "bgm.json": {"folder": "installed-bgm", "level_db": "-31"},
-                    "settings.json": {"terms_fuzzy": "1"},
+                    "settings.json": {"terms_fuzzy": "1", "media_tools_dir": str(external)},
                 }
                 for name, value in settings.items():
                     Path(conf, name).write_text(json.dumps(value), encoding="utf-8")
@@ -170,6 +173,7 @@ class InstallationPathTests(unittest.TestCase):
                 environment = dict(os.environ)
                 environment.pop("SMARTCUT_HOME", None)
                 environment.pop("SC_TRAIN_DIR", None)
+                environment.pop("SMARTCUT_FFMPEG_DIR", None)
                 environment["SMARTCUT_TEST_INSTALL"] = home
                 environment["PYTHONUTF8"] = "1"
                 if explicit_environment:
@@ -206,8 +210,8 @@ class InstallationPathTests(unittest.TestCase):
                     assert Path(learn.MODEL_PATH).parent == home / 'conf'
                     assert Path(learn.cache_path('sample.mp4')).is_relative_to(home / 'cache_learn')
                     assert (home / 'cache_learn/cache_learn').is_dir()
-                    with mock.patch('index.find_ffmpeg', side_effect=FileNotFoundError):
-                        assert Path(seam_continuity._ffmpeg_path()) == home / 'bin/ffmpeg.exe'
+                    name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+                    assert Path(seam_continuity._ffmpeg_path()) == home / 'external-tools' / name
                     assert not list((home / '_internal').iterdir())
                     print('installed-config-values-ok')
                     """)

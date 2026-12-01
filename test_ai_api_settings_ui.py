@@ -119,7 +119,7 @@ class AiApiSettingsUiTests(unittest.TestCase):
                 self._dispose(dialog)
 
     def test_main_window_status_is_redacted(self):
-        import ui_main_v2
+        import ui_main
 
         secret = "status-bar-secret"
         with tempfile.TemporaryDirectory() as home:
@@ -134,7 +134,7 @@ class AiApiSettingsUiTests(unittest.TestCase):
                     "llm_api_timeout": 120,
                 }, handle)
             with mock.patch.dict(os.environ, {"SMARTCUT_HOME": home}, clear=False):
-                window = ui_main_v2.MainWindowV2()
+                window = ui_main.MainWindow()
                 try:
                     self.assertIn("DeepSeek", window.lbl_env.text())
                     self.assertIn("deepseek-chat", window.lbl_env.text())

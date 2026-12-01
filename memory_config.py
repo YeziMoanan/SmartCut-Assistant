@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import copy
-import json
 import os
 import sys
-import tempfile
+import state_store
 from pathlib import Path
 
 
@@ -98,53 +97,25 @@ def _coerce(raw: dict | None) -> dict:
 
 
 def load_config(path: str | os.PathLike | None = None,
-                home: str | os.PathLike | None = None) -> dict:
+                home: str | os.PathLike | None = None, *, notify=None) -> dict:
     target = os.fspath(path) if path is not None else config_path(home)
-    try:
-        with open(target, "r", encoding="utf-8") as fh:
-            raw = json.load(fh)
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
-        raw = {}
-    return _coerce(raw if isinstance(raw, dict) else {})
-
-
-def _atomic_json(path: str, payload: dict) -> None:
-    parent = os.path.dirname(os.path.abspath(path))
-    os.makedirs(parent, exist_ok=True)
-    fd, temp_path = tempfile.mkstemp(prefix=".director_memory.", suffix=".tmp", dir=parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            json.dump(payload, fh, ensure_ascii=False, indent=2, sort_keys=True)
-            fh.write("\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(temp_path, path)
-    except Exception:
-        try:
-            os.remove(temp_path)
-        except OSError:
-            pass
-        raise
+    return _coerce(state_store.read(target, notify=notify))
 
 
 def save_config(updates: dict, path: str | os.PathLike | None = None,
-                home: str | os.PathLike | None = None) -> dict:
+                home: str | os.PathLike | None = None, *, baseline=None, notify=None) -> dict:
     """Merge and atomically save settings while preserving unknown future keys."""
     if not isinstance(updates, dict):
         raise TypeError("memory config updates must be a dict")
     target = os.fspath(path) if path is not None else config_path(home)
-    existing = {}
-    try:
-        with open(target, "r", encoding="utf-8") as fh:
-            loaded = json.load(fh)
-            if isinstance(loaded, dict):
-                existing = loaded
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
-        pass
-    existing.update(updates)
-    payload = _coerce(existing)
-    _atomic_json(target, payload)
-    return payload
+    def merge(current):
+        active = _coerce(current)
+        if baseline is not None:
+            for key, wanted in updates.items():
+                if active.get(key) not in (baseline.get(key), wanted):
+                    raise state_store.StateConflict(f"导演记忆设置 {key} 已在别处修改，请重新打开设置。")
+        return _coerce({**current, **updates})
+    return state_store.update(target, merge, notify=notify)
 
 
 def resolve_root(config: dict | None = None,

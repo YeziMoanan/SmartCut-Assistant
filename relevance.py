@@ -94,15 +94,15 @@ def attach(index_path: str):
     p = index_path
     if os.path.isdir(p):
         p = os.path.join(p, "index.json")
-    data = json.load(open(p, encoding="utf-8"))
+    import state_store
+    data, revision = state_store.read(p, required=True, revision=True)
     rel, cont = relevance(data)
     if not rel:
         print("没有台词")
         return 1
     data["seg_relevance"] = rel
     data["seg_continuity"] = cont
-    with open(p, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, ensure_ascii=False)
+    state_store.replace(p, data, expected=revision)
     print("已写入 %d 句：相关度 %.2f~%.2f（中位 %.2f），连续性中位 %.2f"
           % (len(rel), min(rel), max(rel), sorted(rel)[len(rel) // 2],
              sorted(cont)[len(cont) // 2]))

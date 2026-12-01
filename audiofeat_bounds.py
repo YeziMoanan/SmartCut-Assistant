@@ -395,8 +395,8 @@ def refine_index(idx_path: str, on_status=None):
     """给索引用：算精确边界，写进 segments_refined。"""
     import index as ix
     p = os.path.join(idx_path, "index.json") if os.path.isdir(idx_path) else idx_path
-    with open(p, encoding="utf-8") as f:
-        data = json.load(f)
+    import state_store
+    data, revision = state_store.read(p, required=True, revision=True)
     segs = data.get("segments") or []
     if not segs:
         print("没有台词")
@@ -441,8 +441,7 @@ def refine_index(idx_path: str, on_status=None):
     data["segments_refined"] = [[a, b] for a, b in ref]
     data["segments_refined_version"] = CAPTION_REFINEMENT_VERSION
     data["segments_refined_metadata"] = metadata_for_index(data)
-    with open(p, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, ensure_ascii=False)
+    state_store.replace(p, data, expected=revision)
     st("完成：%d/%d 句边界有改动，已写入 %s" % (moved, len(segs), p))
     return 0
 

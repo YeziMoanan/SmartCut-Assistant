@@ -1090,12 +1090,12 @@ def main(argv=None):
     path = args.index
     if os.path.isdir(path):
         path = os.path.join(path, "index.json")
-    if not os.path.isfile(path):
+    import state_store
+    try:
+        data, revision = state_store.read(path, required=True, revision=True, notify=log)
+    except FileNotFoundError:
         log("找不到：%s" % path)
         return 1
-
-    with open(path, encoding="utf-8") as handle:
-        data = json.load(handle)
     cards = data.get("cards") or []
     segments = data.get("segments") or []
     segment_rows = [{"id": "s%06d" % (i + 1), "start": row[0], "end": row[1],
@@ -1155,8 +1155,10 @@ def main(argv=None):
     idx_dir = os.path.dirname(os.path.abspath(path))
     bak = os.path.join(idx_dir, "index.before_proof.json")
     if not os.path.isfile(bak):
-        with open(bak, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, ensure_ascii=False, indent=1)
+        try:
+            state_store.replace(bak, data, expected=None)
+        except state_store.StateConflict:
+            pass  # Another run already preserved the first pre-correction snapshot.
 
     # 逐句校对独立保存，不能用几十秒的卡片摘要覆盖原 ASR 时间轴。
     old_texts = {cid: (by_id[cid].get("text") or "").strip() for cid in changes}
@@ -1177,8 +1179,7 @@ def main(argv=None):
         for cid, sug in lowconf.items():
             by_id[cid]["text_suggest"] = sug
 
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, ensure_ascii=False, indent=1)
+    state_store.replace(path, data, expected=revision, notify=log)
 
     report = os.path.join(idx_dir, "订正记录.md")
     with open(report, "w", encoding="utf-8") as fh:

@@ -142,6 +142,9 @@ class QueueWorker(QThread):
             memory = None
             task_id = None
             try:
+                import audio_selection
+                tracks = audio_selection.configured(it.get("tracks"))
+                analysis_tracks = audio_selection.normalized(it.get("analysis_tracks", tracks))
                 stem = os.path.splitext(os.path.basename(path))[0]
                 out_dir = os.path.join(ix.work_root(), "索引", stem)
                 os.makedirs(out_dir, exist_ok=True)
@@ -156,7 +159,8 @@ class QueueWorker(QThread):
                     if memory_cfg.get("enabled", True):
                         memory = task_autosave.open_autosave_store(config=memory_cfg)
                         task_id = str(it.get("task_id") or "") or memory.create_task(
-                            {"sources": [os.path.abspath(path)], "queue_index": i},
+                            {"sources": [os.path.abspath(path)], "queue_index": i,
+                             "tracks": tracks, "analysis_tracks": analysis_tracks},
                             mode=self.edit_mode, level=lvl, status="pending")
                         it["task_id"] = task_id
                         import workflow_engine
@@ -175,12 +179,16 @@ class QueueWorker(QThread):
                 def on_stat(msg, _i=i):
                     self.item_state.emit(_i, "run", -1, str(msg or ""))
 
-                _log("调用 index_video：%s" % out_dir)
-                ix.index_video(path, out_dir, model_size=self.model_size,
-                               models_dir=self.model_dir,
-                               on_status=on_stat, on_progress=on_prog,
-                               should_stop=lambda: self._stop or self._skip == self._idx)
-                _log("index_video 返回")
+                index_path = os.path.join(out_dir, "index.json")
+                fresh = (os.path.isfile(index_path) and ix.index_freshness(
+                    index_path, path, analysis_tracks=analysis_tracks)["reusable"])
+                if fresh:
+                    on_stat("素材和所选音轨未变，复用索引")
+                else:
+                    ix.index_video(path, out_dir, model_size=self.model_size,
+                                   models_dir=self.model_dir, audio_stream=audio_selection.for_index(analysis_tracks),
+                                   on_status=on_stat, on_progress=on_prog,
+                                   should_stop=lambda: self._stop or self._skip == self._idx)
                 if self._skip == i or self._stop:
                     if memory is not None and task_id:
                         memory.record_stage_state(
@@ -197,7 +205,7 @@ class QueueWorker(QThread):
                         index_duration = 0.0
                     memory.record_stage_state(
                         task_id, "analyze", "completed",
-                        output_artifact_id="%s.INDEX-V1" % task_id,
+                        output_artifact_id="%s.INDEX-V2" % task_id,
                         payload={"index_dir": out_dir, "duration": index_duration},
                         metadata={"artifact_type": "index", "neutral": True})
                 out = ""
@@ -220,7 +228,7 @@ class QueueWorker(QThread):
                                             index_dir=out_dir,
                                             on_log=lambda s: None,
                                             model_editor=True,
-                                            tracks=it.get("tracks"),
+                                            tracks=tracks, analysis_tracks=analysis_tracks,
                                             output_dir=want or None,
                                             burn_subs=self.burn_subs,
                                             loudness_norm=self.loudness_norm,
@@ -891,7 +899,7 @@ class QueueDialog(QDialog):
         it = self.items[row]
         try:
             import ui_dialogs
-            dlg = ui_dialogs.AudioDialog(self, it["path"])
+            dlg = ui_dialogs.AudioDialog(self, it["path"], item_tracks=it.get("tracks"), per_item=True)
             if dlg.exec() == 1:      # QDialog.Accepted
                 picks = [k for k, cb in getattr(dlg, "boxes", {}).items() if cb.isChecked()]
                 if picks:

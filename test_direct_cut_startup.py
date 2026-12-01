@@ -8,7 +8,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtWidgets import QApplication
 
-import ui_main_v2
+import ui_main
 
 
 class _Signal:
@@ -50,9 +50,9 @@ class DirectCutStartupTests(unittest.TestCase):
         _FakeWorker.instances = []
         _FakeWorker.fail_start = False
         self._selfcheck_patch = mock.patch.object(
-            ui_main_v2.QTimer, "singleShot", staticmethod(lambda *_args: None))
+            ui_main.QTimer, "singleShot", staticmethod(lambda *_args: None))
         self._selfcheck_patch.start()
-        self.window = ui_main_v2.MainWindowV2()
+        self.window = ui_main.MainWindow()
         self.window.src = "example.mp4"
         self.window.index_dir = "example-index"
         self.window.btn_direct.setEnabled(True)
@@ -65,7 +65,7 @@ class DirectCutStartupTests(unittest.TestCase):
         self._selfcheck_patch.stop()
 
     def test_button_click_does_not_pass_qt_checked_bool_as_request(self):
-        with mock.patch.object(ui_main_v2, "CutWorker", _FakeWorker):
+        with mock.patch.object(ui_main, "CutWorker", _FakeWorker):
             self.window.btn_direct.click()
 
         self.assertEqual(1, len(_FakeWorker.instances))
@@ -74,7 +74,7 @@ class DirectCutStartupTests(unittest.TestCase):
         self.assertFalse(self.window.btn_direct.isEnabled())
 
     def test_direct_cut_ignores_legacy_bool_argument(self):
-        with mock.patch.object(ui_main_v2, "CutWorker", _FakeWorker):
+        with mock.patch.object(ui_main, "CutWorker", _FakeWorker):
             self.window.direct_cut(False)
 
         self.assertEqual(1, len(_FakeWorker.instances))
@@ -85,7 +85,7 @@ class DirectCutStartupTests(unittest.TestCase):
         def fail_constructor(*args, **kwargs):
             raise RuntimeError("worker construction failed")
 
-        with mock.patch.object(ui_main_v2, "CutWorker", fail_constructor):
+        with mock.patch.object(ui_main, "CutWorker", fail_constructor):
             self.window.direct_cut()
 
         self.assertTrue(self.window.btn_direct.isEnabled())
@@ -96,7 +96,7 @@ class DirectCutStartupTests(unittest.TestCase):
 
     def test_worker_start_failure_restores_idle_state(self):
         _FakeWorker.fail_start = True
-        with mock.patch.object(ui_main_v2, "CutWorker", _FakeWorker):
+        with mock.patch.object(ui_main, "CutWorker", _FakeWorker):
             self.window.direct_cut()
 
         self.assertTrue(self.window.btn_direct.isEnabled())

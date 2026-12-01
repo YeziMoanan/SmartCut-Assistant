@@ -129,7 +129,8 @@ def _extract_audio_stream(src, stream_index, out_dir):
     out = os.path.join(out_dir, "stream_%d.m4a" % (stream_index + 1))
     if os.path.isfile(out) and os.path.getsize(out) > 1024:
         return out
-    ffmpeg = os.path.join(BASE, "bin", "ffmpeg.exe")
+    from media_tools import resolve_tools
+    ffmpeg = resolve_tools().ffmpeg
     try:
         subprocess.run(
             [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",

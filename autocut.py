@@ -24,6 +24,7 @@ except Exception:
 import argparse
 import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
@@ -1837,6 +1838,9 @@ def _piece_cmd(ff, src, piece, out, r, fps, scale, tracks=None, ass_name=None,
              "-filter_complex", graph] + maps + enc + [out]), (d1 + d2 - d)
 
 
+_MAX_SINGLE_TIMELINE_PIECES = 256
+
+
 def _single_decode_eligibility(pieces, free_tracks=None):
     """Return whether one sequential source decode can reproduce ``pieces``.
 
@@ -1851,6 +1855,8 @@ def _single_decode_eligibility(pieces, free_tracks=None):
     """
     if free_tracks:
         return False, "自由音轨使用独立时间钟"
+    if len(pieces or ()) > _MAX_SINGLE_TIMELINE_PIECES:
+        return False, "超过单输入滤镜的片段上限，按原顺序分段导出"
     source_ranges = []
     for piece in pieces or []:
         kind = str(piece[0]) if piece else ""
@@ -1865,8 +1871,11 @@ def _single_decode_eligibility(pieces, free_tracks=None):
                 return False, "%s 不是受支持的时间线片段" % (kind or "未知")
         except (IndexError, TypeError, ValueError):
             return False, "片段时间无效"
-        if any(end <= start for start, end in clean):
-            return False, "存在空片段"
+        if any(not (math.isfinite(start) and math.isfinite(end) and 0 <= start < end)
+               for start, end in clean):
+            return False, "片段范围无效"
+        if source_ranges and clean[0][0] < source_ranges[-1][1]:
+            return False, "片段乱序、重复或重叠，按原顺序分段导出"
         source_ranges.extend(clean)
     if not source_ranges:
         return False, "没有源画面片段"
@@ -1905,28 +1914,33 @@ def _filter_number(value):
     return text if text and text != "-0" else "0"
 
 
+def _time_lookup(items, clock, start, leaf):
+    """Build a binary time lookup; FFmpeg rejects deeply nested linear formulas.
+
+    items must be sorted and non-overlapping. Each leaf handles the gap after
+    its interval. The caller quotes the resulting expression in the graph.
+    """
+    def build(lo, hi):
+        if hi - lo == 1:
+            return leaf(items[lo])
+        mid = (lo + hi) // 2
+        return "if(lt(%s,%s),%s,%s)" % (
+            clock, _filter_number(start(items[mid])), build(lo, mid), build(mid, hi))
+    return build(0, len(items)) if items else "0"
+
+
 def _select_expr(rows):
-    # Commas belong to the expression function, not the filter chain.
-    return "+".join(
-        "gte(t\\,%s)*lt(t\\,%s)" % (
-            _filter_number(row["source_start"]),
-            _filter_number(row["source_end"]))
-        for row in rows)
+    return _time_lookup(rows, "t", lambda r: r["source_start"],
+                        lambda r: "gte(t,%s)*lt(t,%s)" % (
+                            _filter_number(r["source_start"]),
+                            _filter_number(r["source_end"])))
 
 
 def _remap_pts_expr(rows):
     """Piecewise source PTS -> output PTS, preserving chapter-card gaps."""
-    tail = None
-    for row in reversed(rows):
-        mapped = "PTS*TB-%s+%s" % (
-            _filter_number(row["source_start"]),
-            _filter_number(row["output_start"]))
-        if tail is None:
-            tail = mapped
-        else:
-            tail = "if(lt(PTS*TB\\,%s)\\,%s\\,%s)" % (
-                _filter_number(row["source_end"]), mapped, tail)
-    return "(%s)/TB" % (tail or "0")
+    offsets = _time_lookup(rows, "PTS*TB", lambda r: r["source_start"],
+                           lambda r: _filter_number(r["output_start"] - r["source_start"]))
+    return "(PTS*TB+(%s))/TB" % offsets
 
 
 def _single_piece_effects(rows, r, *, audio=False):
@@ -1982,8 +1996,8 @@ def _single_piece_effects(rows, r, *, audio=False):
                         _filter_number(min(output_end, output_start + 0.25))))
     if gain_windows:
         variable = "t" if audio else "T"
-        gain = "1"
-        for start, end, kind in reversed(gain_windows):
+        def gain_at(window):
+            start, end, kind = window
             duration = max(1e-6, end - start)
             if kind == "in":
                 local = "clip((%s-%s)/%s,0,1)" % (
@@ -1991,9 +2005,10 @@ def _single_piece_effects(rows, r, *, audio=False):
             else:
                 local = "clip((%s-%s)/%s,0,1)" % (
                     _filter_number(end), variable, _filter_number(duration))
-            gain = "if(between(%s,%s,%s),%s,%s)" % (
+            return "if(between(%s,%s,%s),%s,1)" % (
                 variable, _filter_number(start), _filter_number(end),
-                local, gain)
+                local)
+        gain = _time_lookup(sorted(gain_windows), variable, lambda w: w[0], gain_at)
         if audio:
             # Unlike afade, a conditional volume returns to gain=1 outside its
             # own window, so one piece's fade cannot mute later pieces.
@@ -3670,11 +3685,11 @@ def render(src, segments, seams, out_path, conf, on_log=print, on_progress=None,
 # --------------------------------------------------------------------------
 # 四、命令行
 # --------------------------------------------------------------------------
-def load_index(path):
+def load_index(path, *, notify=None):
+    import state_store
     if os.path.isdir(path):
         path = os.path.join(path, "index.json")
-    with open(path, encoding="utf-8") as handle:
-        data = json.load(handle)
+    data = state_store.read(path, required=True, notify=notify)
     if "analysis" not in data:
         print("提示：这份索引是老格式（没有 analysis 数据），只能拼接、不能判空段。")
         print("      重新建一次索引就会带上。")

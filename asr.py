@@ -128,9 +128,8 @@ def warmup(name=None):
 
 def _decode(path, sr=16000):
     """ffmpeg 解码成 16k 单声道 float32（绕开 PyAV 版本不兼容）。"""
-    ffmpeg = os.path.join(BASE, "bin", "ffmpeg.exe")
-    if not os.path.isfile(ffmpeg):
-        ffmpeg = "ffmpeg"
+    from media_tools import resolve_tools
+    ffmpeg = resolve_tools().ffmpeg
     done = subprocess.run(
         [ffmpeg, "-hide_banner", "-loglevel", "error", "-i", path,
          "-ac", "1", "-ar", str(sr), "-f", "s16le", "-"],

@@ -25,9 +25,8 @@ SR = 16000
 
 
 def _ffmpeg():
-    local = os.path.join(os.path.dirname(os.path.dirname(
-        os.path.abspath(__file__))), "bin", "ffmpeg.exe")
-    return local if os.path.isfile(local) else "ffmpeg"
+    from media_tools import resolve_tools
+    return resolve_tools().ffmpeg
 
 
 class AudioSource:

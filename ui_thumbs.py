@@ -33,11 +33,8 @@ def thumb_path(index_dir: str, cid) -> str:
 
 
 def _ffmpeg() -> str:
-    try:
-        import export as ex
-        return ex.find_ffmpeg()
-    except Exception:
-        return "ffmpeg"
+    from media_tools import resolve_tools
+    return resolve_tools().ffmpeg
 
 
 def extract(src: str, t: float, out: str, hw: bool = False,

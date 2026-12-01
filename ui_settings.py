@@ -6,11 +6,10 @@
 """
 from __future__ import annotations
 
-import json
 import os
-import tempfile
+import state_store
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QObject, QRunnable, QThreadPool, Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel,
     QDoubleSpinBox, QLineEdit, QListWidget, QMessageBox, QPushButton, QSpinBox,
@@ -34,34 +33,13 @@ def _settings_path():
     return os.path.join(_home(), "conf", "settings.json")
 
 
-def _load_settings():
-    try:
-        with open(_settings_path(), encoding="utf-8") as handle:
-            value = json.load(handle)
-        return value if isinstance(value, dict) else {}
-    except (OSError, ValueError, TypeError):
-        return {}
+def _load_settings(notify=None):
+    return state_store.Settings(state_store.read(_settings_path(), notify=notify))
 
 
-def _save_settings(value):
-    path = _settings_path()
-    folder = os.path.dirname(path)
-    os.makedirs(folder, exist_ok=True)
-    fd, temp_path = tempfile.mkstemp(prefix=".settings-", suffix=".tmp", dir=folder)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            json.dump(dict(value), handle, ensure_ascii=False, indent=2)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp_path, path)
-        return True
-    finally:
-        try:
-            if os.path.exists(temp_path):
-                os.remove(temp_path)
-        except OSError:
-            pass
+def _save_settings(value, *, baseline=None, notify=None):
+    state_store.patch(_settings_path(), value, baseline=baseline, notify=notify)
+    return True
 
 
 def _row(label: str, widget: QWidget, hint: str = "") -> QWidget:
@@ -82,20 +60,45 @@ def _row(label: str, widget: QWidget, hint: str = "") -> QWidget:
     return box
 
 
+class _ProbeResult(QObject):
+    ready = Signal(str, str)
+
+
+class _MediaProbe(QRunnable):
+    def __init__(self, directory):
+        super().__init__()
+        self.directory = directory
+        self.result = _ProbeResult()
+
+    def run(self):
+        from media_tools import MediaToolsError, describe_tools
+        try:
+            summary = describe_tools(_home(), configured_dir=self.directory)
+        except (MediaToolsError, ValueError) as exc:
+            summary = str(exc)
+        self.result.ready.emit(self.directory, summary)
+
+
 class SettingsDialogV2(QDialog):
     def __init__(self, parent=None, initial_page=None):
         super().__init__(parent)
         self.setWindowTitle("设置 · " + PRODUCT_NAME)
         self.resize(940, 660)
         self.setMinimumSize(860, 560)
-        self._cfg = _load_settings()
-        self._save = _save_settings
+        self._state_notices = []
+        self._cfg = _load_settings(self._state_notices.append)
         try:
             import memory_config
-            self._memory_cfg = memory_config.load_config(home=_home())
-        except Exception:
+            self._memory_cfg = memory_config.load_config(home=_home(), notify=self._state_notices.append)
+        except (OSError, ValueError) as exc:
+            self._state_notices.append(f"导演记忆设置未能读取：{exc}")
             self._memory_cfg = {}
         self._build()
+        self._opening_values = self._form_values()
+        self._opening_memory = self._memory_updates()
+        self._opening_bgm = self._bgm_values()
+        self.storage_notice.setText("\n".join(self._state_notices))
+        self.storage_notice.setVisible(bool(self._state_notices))
         if initial_page is not None:
             self.select_page(initial_page)
 
@@ -120,6 +123,10 @@ class SettingsDialogV2(QDialog):
         b_close.clicked.connect(self.reject)
         hl.addWidget(b_close)
         root.addWidget(head)
+        self.storage_notice = QLabel()
+        self.storage_notice.setWordWrap(True)
+        self.storage_notice.setStyleSheet("color:#ffca79;padding:4px 16px;")
+        root.addWidget(self.storage_notice)
 
         body = QHBoxLayout()
         body.setContentsMargins(0, 0, 0, 0)
@@ -198,10 +205,10 @@ class SettingsDialogV2(QDialog):
         return True
 
     # ------------------------------------------------------------ 各页
-    def _path_row(self, key, label, hint=""):
+    def _path_row(self, key, label, hint="", placeholder=None):
         edit = QLineEdit(self._cfg.get(key) or "")
         edit.setFixedHeight(28)
-        edit.setPlaceholderText("留空 = 工作目录\\导出\\<素材名>")
+        edit.setPlaceholderText(placeholder or "留空 = 工作目录\\导出\\<素材名>")
         box = QWidget()
         lay = QHBoxLayout(box)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -220,7 +227,7 @@ class SettingsDialogV2(QDialog):
         return _row(label, box, hint)
 
     def _pick(self, edit):
-        d = QFileDialog.getExistingDirectory(self, "选择输出目录")
+        d = QFileDialog.getExistingDirectory(self, "选择目录")
         if d:
             edit.setText(d)
 
@@ -242,8 +249,32 @@ class SettingsDialogV2(QDialog):
         lay.addWidget(self._path_row("out_single", "每段导出", "每段各存一个文件"))
         lay.addWidget(self._path_row("out_merge", "合并成一条", "拼成一条成片"))
         lay.addWidget(self._path_row("out_autocut", "智能剪辑", "自动剪空段后出片"))
+        lay.addWidget(self._path_row("media_tools_dir", "媒体工具目录",
+                                     "选择同时含有 ffmpeg 和 ffprobe 的目录",
+                                     placeholder="留空 = 从现有 PATH 查找"))
+        self.probe_media = QPushButton("重新检测 FFmpeg / ffprobe")
+        self.probe_media.clicked.connect(self._inspect_media)
+        self.media_report = QLabel()
+        self.media_report.setWordWrap(True)
+        self.media_report.setTextFormat(Qt.PlainText)
+        self.media_report.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        lay.addWidget(self.probe_media)
+        lay.addWidget(self.media_report)
         lay.addStretch(1)
         return page
+
+    def _inspect_media(self):
+        self.probe_media.setEnabled(False)
+        self.media_report.setText("正在读取工具版本、编码器和滤镜…")
+        job = _MediaProbe(self._w_media_tools_dir.text().strip())
+        job.result.ready.connect(self._show_media_report)
+        QThreadPool.globalInstance().start(job)
+
+    def _show_media_report(self, directory, report):
+        self.probe_media.setEnabled(True)
+        if directory != self._w_media_tools_dir.text().strip():
+            report = "目录已更改，请重新检测。"
+        self.media_report.setText(report)
 
     def _page_cut(self):
         page = QWidget()
@@ -318,10 +349,12 @@ class SettingsDialogV2(QDialog):
         self._bgm_conf_path = os.path.join(_home(), "conf", "bgm.json")
         try:
             import bgm
-            bc = bgm.load_conf(self._bgm_conf_path)
-        except Exception:  # noqa: BLE001
+            bc = bgm.load_conf(self._bgm_conf_path, notify=self._state_notices.append)
+        except (ValueError, OSError) as exc:
+            self._state_notices.append(f"BGM 配置未能读取：{exc}")
             bc = {"folder": "", "level_db": "-22"}
 
+        self._bgm_baseline = getattr(bc, "raw", bc)
         self.bgm_folder_edit = QLineEdit(str(bc.get("folder", "") or ""))
         self.bgm_folder_edit.setFixedHeight(28)
         self.bgm_folder_edit.setPlaceholderText("选择一个存放 BGM 的文件夹")
@@ -756,7 +789,7 @@ class SettingsDialogV2(QDialog):
             QMessageBox.warning(self, "打不开", str(exc))
 
     # ------------------------------------------------------------ 保存
-    def accept(self):
+    def _form_values(self):
         cfg = dict(self._cfg)
         keys = set(cfg.keys()) | set(getattr(self, "_bound_keys", set()))
         for key in keys:
@@ -776,7 +809,23 @@ class SettingsDialogV2(QDialog):
         cfg["llm_provider"] = provider
         cfg["llm_api_timeout"] = ai_api_settings.normalize_timeout(
             cfg.get("llm_api_timeout"))
-        if ai_api_settings.is_remote(provider):
+        import cut_strength
+        keep_percent = cfg.pop("keep_ratio_percent", None)
+        if keep_percent is not None:
+            cfg["keep_ratio"] = cut_strength.normalize_ratio(keep_percent)
+        else:
+            cfg["keep_ratio"] = cut_strength.ratio_from_settings(cfg)
+        cfg["cut_level"] = cut_strength.level_for_ratio(cfg["keep_ratio"])
+        return cfg
+
+    def _bgm_values(self):
+        return {"folder": self.bgm_folder_edit.text().strip(),
+                "level_db": "%.0f" % self.bgm_level.value()}
+
+    def accept(self):
+        import ai_api_settings
+        cfg = self._form_values()
+        if ai_api_settings.is_remote(cfg["llm_provider"]):
             base_url = str(cfg.get("llm_api_base_url") or "").strip()
             if not (base_url.startswith("https://") or
                     base_url.startswith("http://")):
@@ -787,17 +836,15 @@ class SettingsDialogV2(QDialog):
             if not str(cfg.get("llm_api_model") or "").strip():
                 QMessageBox.warning(self, "设置未保存", "请填写 AI API 模型名。")
                 return
-        import cut_strength
-        keep_percent = cfg.pop("keep_ratio_percent", None)
-        if keep_percent is not None:
-            cfg["keep_ratio"] = cut_strength.normalize_ratio(keep_percent)
-        else:
-            cfg["keep_ratio"] = cut_strength.ratio_from_settings(cfg)
-        cfg["cut_level"] = cut_strength.level_for_ratio(cfg["keep_ratio"])
+        edits = {k: v for k, v in cfg.items() if self._opening_values.get(k) != v}
+        if "keep_ratio" in edits:
+            edits["cut_level"] = cfg["cut_level"]
+        notify = lambda msg: QMessageBox.warning(self, "配置恢复", msg)
         try:
             import memory_config
             import task_memory
-            updates = self._memory_updates()
+            updates = {k: v for k, v in self._memory_updates().items()
+                       if self._opening_memory.get(k) != v}
             old_cfg = dict(self._memory_cfg)
             new_cfg = dict(old_cfg)
             new_cfg.update(updates)
@@ -817,24 +864,27 @@ class SettingsDialogV2(QDialog):
                 if answer == QMessageBox.Yes:
                     task_memory.migrate_root(old_root, new_root)
             memory_config.ensure_root(new_cfg, home=_home())
-            self._memory_cfg = memory_config.save_config(updates, home=_home())
+            if updates:
+                self._memory_cfg = memory_config.save_config(
+                    updates, home=_home(), baseline=self._memory_cfg, notify=notify)
+                self._opening_memory = self._memory_updates()
         except Exception as exc:  # noqa: BLE001
             QMessageBox.warning(self, "保存失败", "导演记忆配置写入失败：%s" % exc)
             return
         try:
-            if self._save:
-                result = self._save(cfg)
-                if result is False:
-                    raise OSError("写入 settings.json 失败")
+            if edits:
+                _save_settings(edits, baseline=self._cfg.raw, notify=notify)
+                self._cfg.raw.update(edits)
+                self._opening_values = cfg
         except Exception as exc:  # noqa: BLE001
             QMessageBox.warning(self, "保存失败", str(exc))
             return
         try:
             import bgm
-            bgm.save_conf({
-                "folder": self.bgm_folder_edit.text().strip(),
-                "level_db": "%.0f" % self.bgm_level.value(),
-            }, self._bgm_conf_path)
+            edits = {k: v for k, v in self._bgm_values().items()
+                     if self._opening_bgm.get(k) != v}
+            if edits:
+                bgm.save_conf(edits, self._bgm_conf_path, baseline=self._bgm_baseline, notify=notify)
         except Exception as exc:  # noqa: BLE001
             QMessageBox.warning(self, "保存失败", "BGM 配置写入失败：%s" % exc)
             return
