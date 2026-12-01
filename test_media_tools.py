@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from media_tools import (
     MediaToolsError, describe_tools, filter_complex_file_option, resolve_tools,
-    tool_version,
+    tool_version, validate_delivery_capabilities,
 )
 
 
@@ -54,11 +54,26 @@ class MediaToolsTests(unittest.TestCase):
         with self.assertRaisesRegex(MediaToolsError, "media_tools_dir"):
             resolve_tools(self.root)
 
-    def test_path_does_not_mix_directories_or_implicitly_trust_app_bin(self):
-        self.tools("bin")
+    def test_path_does_not_mix_directories(self):
         os.environ["PATH"] = os.pathsep.join(str(self.tools(n, (n,))) for n in ("ffmpeg", "ffprobe"))
         with self.assertRaisesRegex(MediaToolsError, "ffprobe"):
             resolve_tools(self.root)
+
+    def test_app_bin_is_used_before_path_without_explicit_setting(self):
+        legacy = self.tools("bin")
+        external = self.tools("from-path")
+        os.environ["PATH"] = str(external)
+        pair = resolve_tools(self.root)
+        self.assertEqual("安装目录：bin", pair.source)
+        self.assertEqual(legacy, Path(pair.ffmpeg).parent)
+
+    def test_explicit_clear_removes_saved_override_but_keeps_app_bin(self):
+        legacy = self.tools("bin")
+        external = self.tools("from-path")
+        os.environ["PATH"] = str(external)
+        pair = resolve_tools(self.root, configured_dir="")
+        self.assertEqual("安装目录：bin", pair.source)
+        self.assertEqual(legacy, Path(pair.ffmpeg).parent)
 
     def test_unsaved_directory_including_clear_uses_effective_precedence(self):
         saved, draft, external = [self.tools(x) for x in ("saved", "new", "path")]
@@ -78,10 +93,27 @@ class MediaToolsTests(unittest.TestCase):
                 tool_version(pair)
         with patch("media_tools._describe", side_effect=[
                 "ffmpeg version 8.0", "ffprobe version 8.0",
-                " V....D libx264  x264", " ... subtitles V->V"]):
+                " V....D libx264  x264", " ... ass V->V\n ... subtitles V->V"]):
             report = describe_tools(self.root, configured_dir=str(pair_dir))
-        for text in ("8.0", pair.ffmpeg, pair.ffprobe, "字幕烧录：有", "libx264：有", "NVENC 编码器：无"):
+        for text in ("8.0", pair.ffmpeg, pair.ffprobe, "ASS 字幕烧录：有",
+                     "SRT 字幕烧录：有", "libx264：有", "NVENC 编码器：无"):
             self.assertIn(text, report)
+
+    def test_delivery_capabilities_require_libx264_and_ass(self):
+        pair = resolve_tools(self.root, configured_dir=str(self.tools("complete")))
+        with patch("media_tools._describe", side_effect=[
+                " V....D libx264  x264", " ... ass V->V"]):
+            capabilities = validate_delivery_capabilities(pair)
+        self.assertIn("libx264", capabilities.encoders)
+        self.assertIn("ass", capabilities.filters)
+
+        for encoders, filters, missing in (
+                (" V....D h264_nvenc  nvenc", " ... ass V->V", "libx264"),
+                (" V....D libx264  x264", " ... subtitles V->V", "ass")):
+            with self.subTest(missing=missing), \
+                    patch("media_tools._describe", side_effect=[encoders, filters]):
+                with self.assertRaisesRegex(MediaToolsError, missing):
+                    validate_delivery_capabilities(pair)
 
     def test_filter_complex_file_option_supports_old_and_new_ffmpeg(self):
         class Result:

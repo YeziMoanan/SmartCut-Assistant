@@ -29,6 +29,33 @@ class _Response:
 
 
 class DownloadIntegrityTests(unittest.TestCase):
+    def ffmpeg_archive(self):
+        payload = io.BytesIO()
+        with zipfile.ZipFile(payload, "w") as archive:
+            archive.writestr("ffmpeg-build/bin/ffmpeg.exe", b"ffmpeg")
+            archive.writestr("ffmpeg-build/bin/ffprobe.exe", b"ffprobe")
+        return payload.getvalue()
+
+    def test_ffmpeg_source_is_immutable_and_hash_pinned(self):
+        self.assertEqual(1, len(installer.FFMPEG_SOURCES))
+        url, _label, size, digest = installer.FFMPEG_SOURCES[0]
+        self.assertIn("autobuild-2026-11-25-12-41", url)
+        self.assertNotIn("/latest/", url)
+        self.assertEqual(205524259, size)
+        self.assertEqual(64, len(digest))
+
+    def test_ffmpeg_verifier_rejects_wrong_size_and_hash(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "ffmpeg.zip"
+            path.write_bytes(b"verified payload")
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            self.assertTrue(installer._verified_download(
+                str(path), path.stat().st_size, digest))
+            self.assertFalse(installer._verified_download(
+                str(path), path.stat().st_size + 1, digest))
+            self.assertFalse(installer._verified_download(
+                str(path), path.stat().st_size, "0" * 64))
+
     def test_missing_external_media_tools_gives_configuration_hint(self):
         import media_tools
         with mock.patch.object(media_tools, "resolve_tools", side_effect=media_tools.MediaToolsError("missing")):
@@ -36,6 +63,117 @@ class DownloadIntegrityTests(unittest.TestCase):
         self.assertFalse(available)
         self.assertIn("ffprobe", detail)
         self.assertIn("设置", detail)
+
+    def test_incomplete_ffmpeg_build_is_not_ready(self):
+        import media_tools
+        pair = media_tools.MediaTools("ffmpeg", "ffprobe", "test")
+        with mock.patch.object(media_tools, "resolve_tools", return_value=pair), \
+                mock.patch.object(media_tools, "tool_version", return_value="8.0"), \
+                mock.patch.object(
+                    media_tools, "validate_delivery_capabilities",
+                    side_effect=media_tools.MediaToolsError("缺少 libx264")):
+            available, detail = installer.media_tool_status()
+        self.assertFalse(available)
+        self.assertIn("libx264", detail)
+
+    def test_installer_does_not_finish_or_launch_without_media_tools(self):
+        with tempfile.TemporaryDirectory() as temp:
+            stamp = Path(temp) / ".installed"
+            with mock.patch.object(installer, "STAMP", str(stamp)), \
+                    mock.patch.object(installer, "_setup_log"), \
+                    mock.patch.object(installer, "rule"), \
+                    mock.patch.object(installer, "log"), \
+                    mock.patch.object(installer, "ensure_base_python", return_value="python"), \
+                    mock.patch.object(installer, "ensure_venv", return_value=True), \
+                    mock.patch.object(installer, "ensure_deps", return_value=True), \
+                    mock.patch.object(installer, "ensure_media_tools", return_value=False), \
+                    mock.patch.object(installer, "ensure_models") as models, \
+                    mock.patch.object(installer, "launch") as launch, \
+                    mock.patch.object(installer.sys, "argv", ["installer.py", "--no-launch"]):
+                result = installer.main()
+            self.assertEqual(1, result)
+            self.assertFalse(stamp.exists())
+            models.assert_not_called()
+            launch.assert_not_called()
+
+    def test_valid_existing_media_tools_skip_download(self):
+        with mock.patch.object(installer, "media_tool_status", return_value=(True, "ready")), \
+                mock.patch.object(installer, "_download") as download, \
+                mock.patch.object(installer, "rule"), \
+                mock.patch.object(installer, "log"):
+            self.assertTrue(installer.ensure_media_tools())
+        download.assert_not_called()
+
+    def test_fresh_install_downloads_verifies_extracts_and_rechecks(self):
+        payload = self.ffmpeg_archive()
+        digest = hashlib.sha256(payload).hexdigest()
+        with tempfile.TemporaryDirectory() as temp, \
+                mock.patch.object(installer, "BIN_DIR", temp), \
+                mock.patch.object(installer, "FFMPEG_SOURCES", [
+                    ("https://example.invalid/fixed.zip", "fixed", len(payload), digest)]), \
+                mock.patch.object(installer, "media_tool_status",
+                                  side_effect=[(False, "missing"), (True, "ready")]), \
+                mock.patch.object(installer, "_explicit_media_tool_source", return_value=None), \
+                mock.patch.object(installer, "_validate_media_pair", return_value="test"), \
+                mock.patch.object(installer, "rule"), \
+                mock.patch.object(installer, "log"):
+            def download(_url, destination, _label):
+                Path(destination).write_bytes(payload)
+                return len(payload)
+            with mock.patch.object(installer, "_download", side_effect=download):
+                self.assertTrue(installer.ensure_media_tools())
+            self.assertEqual(b"ffmpeg", (Path(temp) / "ffmpeg.exe").read_bytes())
+            self.assertEqual(b"ffprobe", (Path(temp) / "ffprobe.exe").read_bytes())
+
+    def test_bad_download_is_rejected_before_extraction(self):
+        payload = self.ffmpeg_archive()
+        with tempfile.TemporaryDirectory() as temp, \
+                mock.patch.object(installer, "BIN_DIR", temp), \
+                mock.patch.object(installer, "FFMPEG_SOURCES", [
+                    ("https://example.invalid/fixed.zip", "fixed", len(payload) + 1,
+                     hashlib.sha256(payload).hexdigest())]), \
+                mock.patch.object(installer, "media_tool_status", return_value=(False, "missing")), \
+                mock.patch.object(installer, "_explicit_media_tool_source", return_value=None), \
+                mock.patch.object(installer, "rule"), \
+                mock.patch.object(installer, "log"):
+            with mock.patch.object(
+                    installer, "_download",
+                    side_effect=lambda _url, destination, _label: Path(destination).write_bytes(payload)):
+                self.assertFalse(installer.ensure_media_tools())
+            self.assertFalse((Path(temp) / "ffmpeg.exe").exists())
+            self.assertFalse((Path(temp) / "ffprobe.exe").exists())
+
+    def test_downloaded_build_with_missing_capability_is_not_activated(self):
+        import media_tools
+        payload = self.ffmpeg_archive()
+        digest = hashlib.sha256(payload).hexdigest()
+        with tempfile.TemporaryDirectory() as temp, \
+                mock.patch.object(installer, "BIN_DIR", temp), \
+                mock.patch.object(installer, "FFMPEG_SOURCES", [
+                    ("https://example.invalid/fixed.zip", "fixed", len(payload), digest)]), \
+                mock.patch.object(installer, "media_tool_status", return_value=(False, "missing")), \
+                mock.patch.object(installer, "_explicit_media_tool_source", return_value=None), \
+                mock.patch.object(
+                    installer, "_validate_media_pair",
+                    side_effect=media_tools.MediaToolsError("missing ass")), \
+                mock.patch.object(installer, "rule"), \
+                mock.patch.object(installer, "log"):
+            def download(_url, destination, _label):
+                Path(destination).write_bytes(payload)
+            with mock.patch.object(installer, "_download", side_effect=download):
+                self.assertFalse(installer.ensure_media_tools())
+            self.assertFalse((Path(temp) / "ffmpeg.exe").exists())
+            self.assertFalse((Path(temp) / "ffprobe.exe").exists())
+
+    def test_broken_explicit_media_setting_fails_without_downloading(self):
+        with mock.patch.object(installer, "media_tool_status", return_value=(False, "broken")), \
+                mock.patch.object(installer, "_explicit_media_tool_source",
+                                  return_value="SMARTCUT_FFMPEG_DIR"), \
+                mock.patch.object(installer, "_download") as download, \
+                mock.patch.object(installer, "rule"), \
+                mock.patch.object(installer, "log"):
+            self.assertFalse(installer.ensure_media_tools())
+        download.assert_not_called()
 
     def test_llama_archives_are_size_and_hash_pinned(self):
         self.assertEqual(3, len(setup_llm.ZIPS))

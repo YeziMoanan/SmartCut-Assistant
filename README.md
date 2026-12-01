@@ -7,10 +7,10 @@ SmartCut 把 Windows 上的长视频、录播和游戏实况整理成三种结�
 ## 第一次使用
 
 1. 在 Windows 10/11 x64 上完整解压源码 ZIP，双击 **安装并启动.bat**；要自选安装位置，用 **安装到指定目录.bat**。推荐 Python 3.12，首次取得 Python 依赖和所选模型需要联网。以后用 **启动SmartCut.bat** 打开。
-2. 打开 **工具 → 设置… → 输出目录**。还没有 FFmpeg 时，点 **打开 FFmpeg 官网下载页**，浏览器会打开[官网](https://ffmpeg.org/download.html)。自行下载、解压 Windows 构建后，在「媒体工具目录」选择**同时含 `ffmpeg.exe` 和 `ffprobe.exe` 的文件夹**，点「重新检测 FFmpeg / ffprobe」，核对后保存。如果两者在现有 PATH 的同一目录，可以留空检测。
+2. 首次安装会优先检测环境变量、已保存设置、升级保留的 `bin` 和 PATH；都不可用时，自动下载经过固定字节数与 SHA256 校验的 FFmpeg/ffprobe 构建。需要使用自备版本时，可在 **工具 → 设置… → 输出目录** 选择同时含两者的文件夹并重新检测。
 3. 打开 **文件 → 打开素材…**，选择视频，程序会分析或复用已有索引。第一次可先选一段短素材：在中栏点选两张卡片，右栏点「按顺序合并成一条」，即可得到按所选顺序拼接的 MP4。想让模型决定取舍，则设定保留比例后点「模型剪辑（推荐）」。
 
-**FFmpeg 与 ffprobe 由用户管理。** 本项目的发行目标是 source-bootstrap ZIP，不内置或代下载这两个程序，也不捆绑媒体 DLL、wheel、模型或虚拟环境。官网按钮只打开网页，不安装软件、不改系统 PATH。没有 FFmpeg 也能先打开设置。
+公开发行物是 source-bootstrap ZIP，**不内置 FFmpeg、ffprobe、媒体 DLL、wheel、模型或虚拟环境**。首次安装需要时会从固定 URL 下载并校验媒体工具，再放入安装目录的 `bin`；不会修改系统 PATH。官网按钮和自定义目录用于手动覆盖或故障恢复。
 
 ## 选择你的工作方式
 
@@ -37,7 +37,7 @@ SmartCut 把 Windows 上的长视频、录播和游戏实况整理成三种结�
 | 应用启动、窗口和设置 | [app_main.py](app_main.py) → [desktop_app.py](desktop_app.py) → [ui_main.py](ui_main.py)；`ui_settings.py` 管设置，`ui_queuepanel.py` 管队列面板 |
 | 素材分析与复用 | [index.py](index.py)、`asr.py`、[brains/](brains/)、`audio_evidence_cache.py`、`video_frame_cache.py` |
 | 自动剪辑和交付 | [autopilot.py](autopilot.py) 接收任务，[workflow_engine.py](workflow_engine.py) 定义阶段依赖，`workflow_editorial.py` 处理分析与剪辑，`workflow_delivery.py` 发布成片与报告 |
-| 状态与外部工具 | [state_store.py](state_store.py) 写配置和索引，[task_memory.py](task_memory.py) 存任务检查点，[media_tools.py](media_tools.py) 查找用户提供的媒体工具 |
+| 状态与媒体工具 | [state_store.py](state_store.py) 写配置和索引，[task_memory.py](task_memory.py) 存任务检查点，[media_tools.py](media_tools.py) 解析并验证自定义、升级保留、自动准备或 PATH 中的媒体工具 |
 | Premiere、安装和发行 | [pr_bridge/](pr_bridge/)、`sync_server.py`、`setup_windows.ps1`、[make_release.py](make_release.py)、[发行文件清单](build_tools/release-files.json) |
 | 用户文档与维护 | [docs/](docs/)、[开发与构建](docs/开发与构建.md)、[贡献指南](CONTRIBUTING.md)、[发布检查清单](RELEASE_CHECKLIST.md) |
 

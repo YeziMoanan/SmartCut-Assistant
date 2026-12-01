@@ -1,4 +1,4 @@
-"""Locate the user's FFmpeg installation. Discovery never launches or downloads tools."""
+"""Locate and validate the FFmpeg tools used by SmartCut."""
 from __future__ import annotations
 
 import json
@@ -27,6 +27,12 @@ class MediaTools:
     source: str
 
 
+@dataclass(frozen=True)
+class MediaToolCapabilities:
+    encoders: frozenset[str]
+    filters: frozenset[str]
+
+
 def _pair(directory: Path, source: str):
     suffix = ".exe" if os.name == "nt" else ""
     files = [directory / (name + suffix) for name in ("ffmpeg", "ffprobe")]
@@ -36,10 +42,13 @@ def _pair(directory: Path, source: str):
 
 
 def resolve_tools(home: str | os.PathLike | None = None, *, configured_dir: str | None = None) -> MediaTools:
-    """Explicit env > installed settings > matching pair in one PATH entry.
+    """Explicit env > installed settings > legacy app bin > one PATH entry.
 
     A broken explicit path is an error, never a reason to switch executables.
     Empty/relative PATH entries are ignored so project media cannot shadow tools.
+    The ``bin`` fallback keeps in-place upgrades from v1.1.6 and automatic
+    first-run preparation working. Clearing a settings preview removes only
+    the saved override, so ``bin`` and then PATH remain eligible.
     """
     root = Path(app_home(home))
     source = "SMARTCUT_FFMPEG_DIR"
@@ -67,6 +76,9 @@ def resolve_tools(home: str | os.PathLike | None = None, *, configured_dir: str 
             return pair
         raise MediaToolsError(f"{source} 指向 {directory}，其中须同时有可执行的 ffmpeg 和 ffprobe。"
                               "请选择这两个工具所在的目录。")
+    pair = _pair(root / "bin", "安装目录：bin")
+    if pair is not None:
+        return pair
     for item in os.environ.get("PATH", "").split(os.pathsep):
         path = Path(item.strip('"'))
         if path.is_absolute():
@@ -109,6 +121,33 @@ def tool_version(pair: MediaTools, timeout=4) -> str:
     return identities[0][0]
 
 
+def _listed_names(output: str) -> frozenset[str]:
+    """Return item names from FFmpeg's flag/name/description tables."""
+    return frozenset(match.group(1) for match in re.finditer(
+        r"^\s*\S+\s+(\S+)(?:\s|$)", output or "", re.MULTILINE))
+
+
+def tool_capabilities(pair: MediaTools, timeout=5) -> MediaToolCapabilities:
+    """Inspect the encoder and filter features required by delivery paths."""
+    encoders = _listed_names(_describe(pair.ffmpeg, "-encoders", timeout))
+    filters = _listed_names(_describe(pair.ffmpeg, "-filters", timeout))
+    return MediaToolCapabilities(encoders=encoders, filters=filters)
+
+
+def validate_delivery_capabilities(pair: MediaTools, timeout=5) -> MediaToolCapabilities:
+    """Reject builds that cannot encode SmartCut's standard video/subtitle output."""
+    capabilities = tool_capabilities(pair, timeout=timeout)
+    missing = []
+    if "libx264" not in capabilities.encoders:
+        missing.append("libx264 编码器")
+    if "ass" not in capabilities.filters:
+        missing.append("ass 字幕滤镜")
+    if missing:
+        raise MediaToolsError("当前 FFmpeg 构建缺少交付所需能力：%s。请安装包含 libx264 和 libass 的完整构建。"
+                              % "、".join(missing))
+    return capabilities
+
+
 def filter_complex_file_option(ffmpeg: str | os.PathLike) -> str:
     """Select the supported FFmpeg option for loading a filter graph from a file.
 
@@ -143,13 +182,13 @@ def describe_tools(home=None, *, configured_dir=None):
     """User-requested read-only diagnostics. Never encode or download anything."""
     pair = resolve_tools(home, configured_dir=configured_dir)
     version = tool_version(pair)
-    encoders = _describe(pair.ffmpeg, "-encoders", 5)
-    filters = _describe(pair.ffmpeg, "-filters", 5)
-    def available(output, name):
-        return "有" if re.search(r"^\s*\S+\s+" + re.escape(name) + r"\s", output, re.M) else "无"
+    capabilities = tool_capabilities(pair)
+    def available(names, name):
+        return "有" if name in names else "无"
     return (f"FFmpeg / ffprobe {version}（{pair.source}）\n"
             f"{pair.ffmpeg}\n{pair.ffprobe}\n"
-            f"libx264：{available(encoders, 'libx264')}；"
-            f"NVENC 编码器：{available(encoders, 'h264_nvenc')}；"
-            f"字幕烧录：{available(filters, 'subtitles')}。"
+            f"libx264：{available(capabilities.encoders, 'libx264')}；"
+            f"NVENC 编码器：{available(capabilities.encoders, 'h264_nvenc')}；"
+            f"ASS 字幕烧录：{available(capabilities.filters, 'ass')}；"
+            f"SRT 字幕烧录：{available(capabilities.filters, 'subtitles')}。"
             "编码器列出仅表示构建包含它。")

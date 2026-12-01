@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """SmartCut 智能剪辑助手 · 一站式安装器
 
-一次运行完成：准备运行环境 -> 检查用户的外部 FFmpeg/ffprobe -> 下语音模型和用户选中的唯一
+一次运行完成：准备运行环境 -> 准备并验证 FFmpeg/ffprobe -> 下语音模型和用户选中的唯一
 本地语言模型 -> 自动安装 Premiere 插件 -> 建桌面快捷方式 -> 启动程序。
 
 设计原则：**每一步都先看产物在不在，在就跳过**。所以中途断了、装失败了，
@@ -22,8 +22,10 @@ import time
 import glob
 import json
 import shutil
+import zipfile
 import hashlib
 import subprocess
+import urllib.request
 
 from product_info import PRODUCT_NAME, VERSION, credits_plain_text
 
@@ -31,6 +33,7 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 VENV = os.path.join(BASE, ".venv")
 VENV_PY = os.path.join(VENV, "Scripts", "python.exe")
 VENV_PYW = os.path.join(VENV, "Scripts", "pythonw.exe")
+BIN_DIR = os.path.join(BASE, "bin")
 MODEL_DIR = os.path.join(BASE, "models")
 LOG_DIR = os.path.join(BASE, "logs")
 REQ_FILE = os.path.join(BASE, "requirements.txt")
@@ -42,6 +45,19 @@ STARTER = os.path.join(BASE, "启动SmartCut.bat")
 
 MIRROR = "https://pypi.tuna.tsinghua.edu.cn/simple"
 MIRROR_BACKUP = "https://mirrors.aliyun.com/pypi/simple"
+
+# 固定到已核验的 BtbN 构建，不使用内容会原地变化的 latest 地址。
+# 源码发布 ZIP 不携带这些二进制；首次安装只在没有可用工具时下载。
+FFMPEG_SOURCES = [
+    (
+        "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/"
+        "autobuild-2026-11-25-12-41/"
+        "ffmpeg-N-129288-gc81e35cf2b-win64-gpl.zip",
+        "GitHub BtbN 固定构建",
+        205524259,
+        "ee17bc29170b6f1d6685985260900c57c92967aaaabaf6f2bc8c65b67d76b8c5",
+    ),
+]
 
 # 3.10 以上都能跑；优先 3.12，实在装不上依赖才回退
 GOOD_PY = (3, 10)
@@ -405,24 +421,145 @@ def ensure_deps():
 
 
 # --------------------------------------------------------------------------
-# 步骤 3：媒体工具归用户管理；安装和重复体检均不下载或复制二进制。
+# 步骤 3：优先使用现有媒体工具；没有时下载固定且经过校验的构建。
 # --------------------------------------------------------------------------
+def _validate_media_pair(pair):
+    import media_tools
+    version = media_tools.tool_version(pair)
+    media_tools.validate_delivery_capabilities(pair)
+    return version
+
+
 def media_tool_status():
     import media_tools
     try:
         pair = media_tools.resolve_tools()
-        version = media_tools.tool_version(pair)
+        version = _validate_media_pair(pair)
     except media_tools.MediaToolsError as exc:
         return False, "未就绪：%s。请在设置中选择含 ffmpeg 和 ffprobe 的目录。" % exc
     return True, "%s | %s | %s" % (version, pair.ffmpeg, pair.ffprobe)
 
 
-def check_external_media_tools():
-    rule("第 3 步 / 共 5 步 · 检查外部媒体工具")
+def _explicit_media_tool_source():
+    """Return the explicit override that must be fixed instead of bypassed."""
+    if os.environ.get("SMARTCUT_FFMPEG_DIR", "").strip():
+        return "SMARTCUT_FFMPEG_DIR"
+    settings = os.path.join(BASE, "conf", "settings.json")
+    try:
+        with open(settings, encoding="utf-8-sig") as handle:
+            data = json.load(handle)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, TypeError):
+        return "conf/settings.json"
+    if not isinstance(data, dict):
+        return "conf/settings.json"
+    value = data.get("media_tools_dir", "")
+    if not isinstance(value, str):
+        return "conf/settings.json:media_tools_dir"
+    return "conf/settings.json:media_tools_dir" if value.strip() else None
+
+
+def _download(url, dest, label):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=120) as response:
+        total = int(response.headers.get("Content-Length") or 0)
+        done = 0
+        with open(dest, "wb") as handle:
+            while True:
+                chunk = response.read(1 << 20)
+                if not chunk:
+                    break
+                handle.write(chunk)
+                done += len(chunk)
+                progress(label, done, total)
+    progress_done()
+    return os.path.getsize(dest)
+
+
+def _file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(8 * 1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _verified_download(path, expected_size, expected_sha256):
+    if not os.path.isfile(path) or os.path.getsize(path) != int(expected_size):
+        return False
+    return _file_sha256(path).lower() == str(expected_sha256).lower()
+
+
+def _extract_media_pair(archive, destination):
+    """Extract only the two expected executables, never archive paths."""
+    os.makedirs(destination, exist_ok=True)
+    with zipfile.ZipFile(archive) as zipped:
+        wanted = {}
+        for name in zipped.namelist():
+            base = os.path.basename(name).lower()
+            if base in ("ffmpeg.exe", "ffprobe.exe"):
+                wanted[base] = name
+        missing = sorted({"ffmpeg.exe", "ffprobe.exe"} - set(wanted))
+        if missing:
+            raise RuntimeError("压缩包缺少 %s" % "、".join(missing))
+        for base, name in wanted.items():
+            with zipped.open(name) as source, open(os.path.join(destination, base), "wb") as target:
+                shutil.copyfileobj(source, target)
+
+
+def _download_verified_media_tools():
+    import media_tools
+    os.makedirs(BIN_DIR, exist_ok=True)
+    archive = os.path.join(BIN_DIR, "_ffmpeg_download.zip")
+    stage = os.path.join(BIN_DIR, "_ffmpeg_stage")
+    for url, label, expected_size, expected_sha256 in FFMPEG_SOURCES:
+        shutil.rmtree(stage, ignore_errors=True)
+        try:
+            log("  从 %s 下载固定构建（约 196 MB）…" % label)
+            _download(url, archive, "ffmpeg")
+            if not _verified_download(archive, expected_size, expected_sha256):
+                raise RuntimeError("FFmpeg 大小或 SHA256 不匹配，拒绝解压")
+            log("  下载件已通过固定字节数和 SHA256 校验，正在解压并验证能力 …")
+            _extract_media_pair(archive, stage)
+            pair = media_tools.MediaTools(
+                os.path.join(stage, "ffmpeg.exe"),
+                os.path.join(stage, "ffprobe.exe"),
+                label,
+            )
+            _validate_media_pair(pair)
+            for name in ("ffmpeg.exe", "ffprobe.exe"):
+                os.replace(os.path.join(stage, name), os.path.join(BIN_DIR, name))
+            return True
+        except Exception as exc:  # noqa: BLE001
+            log("  这个下载源未完成：%s" % exc)
+        finally:
+            for path in (archive,):
+                try:
+                    if os.path.exists(path):
+                        os.remove(path)
+                except OSError:
+                    pass
+            shutil.rmtree(stage, ignore_errors=True)
+    return False
+
+
+def ensure_media_tools():
+    rule("第 3 步 / 共 5 步 · 准备并验证媒体工具")
     ready, detail = media_tool_status()
     log("  " + detail)
-    if not ready:
-        log("  继续安装。打开设置后可配置媒体工具；未就绪前不能开始媒体任务。")
+    if ready:
+        log("  已有工具满足交付要求，跳过下载。")
+        return True
+    explicit = _explicit_media_tool_source()
+    if explicit:
+        log("  [X] %s 已显式指定媒体工具。请修正或清空该设置后重试；不会静默改用另一套。" % explicit)
+        return False
+    if not _download_verified_media_tools():
+        log("  [X] 固定 FFmpeg 构建下载、校验或能力检查失败。请重试，或在设置中选择自备完整构建。")
+        return False
+    ready, detail = media_tool_status()
+    log("  " + detail)
     return ready
 
 
@@ -662,7 +799,11 @@ def main():
                 deps_ready = ensure_deps()
     if not deps_ready:
         return 1
-    media_ready = check_external_media_tools()
+    media_ready = ensure_media_tools()
+    if not media_ready:
+        log("  [X] 安装尚未完成：媒体工具未就绪，因此不会写入安装标记或启动程序。")
+        log("  请准备包含 libx264 和 libass 的完整 FFmpeg/ffprobe，配置后重新运行安装器。")
+        return 1
 
     model_ok_all = True
     if no_model:
@@ -684,8 +825,6 @@ def main():
         fh.write(time.strftime("%Y-%m-%d %H:%M:%S\n"))
 
     rule("安装完成")
-    if not media_ready:
-        log("  待配置：外部 FFmpeg / ffprobe，请在设置中选目录后再开始剪辑。")
     if not model_ok_all:
         log("  注意：语音模型还没下完，第一次识别会等得久一些。")
     if not llm_ok:

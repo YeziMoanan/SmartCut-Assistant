@@ -250,7 +250,7 @@ class SettingsDialogV2(QDialog):
         lay.addWidget(self._path_row("out_autocut", "智能剪辑", "自动剪空段后出片"))
         lay.addWidget(self._path_row("media_tools_dir", "媒体工具目录",
                                      "选择同时含有 ffmpeg 和 ffprobe 的目录",
-                                     placeholder="留空 = 从现有 PATH 查找"))
+                                     placeholder="留空 = 自动准备的 bin 或现有 PATH"))
         self.probe_media = QPushButton("重新检测 FFmpeg / ffprobe")
         self.probe_media.clicked.connect(self._inspect_media)
         self.media_report = QLabel()
@@ -258,15 +258,15 @@ class SettingsDialogV2(QDialog):
         self.media_report.setTextFormat(Qt.PlainText)
         self.media_report.setTextInteractionFlags(Qt.TextSelectableByMouse)
         actions = QHBoxLayout()
-        download = QPushButton("打开 FFmpeg 官网下载页")
+        download = QPushButton("手动下载 FFmpeg（备用）")
         download.setToolTip(FFMPEG_DOWNLOAD_PAGE)
         download.clicked.connect(self._open_ffmpeg_download_page)
         actions.addWidget(download)
         actions.addWidget(self.probe_media)
         actions.addStretch()
         lay.addLayout(actions)
-        hint = QLabel("需要工具时，在官网选择 Windows 构建并自行下载、解压。"
-                      "然后在上方选择含 ffmpeg.exe 和 ffprobe.exe 的目录，重新检测并保存。")
+        hint = QLabel("首次安装通常会自动准备并校验媒体工具。需要自备版本或恢复失败安装时，"
+                      "可打开官网，下载解压后在上方选择含 ffmpeg.exe 和 ffprobe.exe 的目录。")
         hint.setWordWrap(True)
         lay.addWidget(hint)
         lay.addWidget(self.media_report)

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """SmartCut 智能剪辑助手 · 指定目录安装器
 
-把整套程序复制到你选的目录，然后在那个目录里建环境、装依赖、检测用户已有媒体工具、
+把整套程序复制到你选的目录，然后在那个目录里建环境、装依赖、自动准备并验证媒体工具、
 建桌面快捷方式。装完双击桌面「SmartCut 智能剪辑助手」就能用。
 
 用法：
@@ -269,7 +269,7 @@ def gui():
     opt.pack(fill="x", padx=16)
     shortcut_var = tk.BooleanVar(value=True)
     launch_var = tk.BooleanVar(value=True)
-    tk.Label(opt, text="媒体工具由用户提供，可在软件设置中选择。").pack(side="left")
+    tk.Label(opt, text="媒体工具默认自动准备，也可在软件设置中选择自备版本。").pack(side="left")
     tk.Checkbutton(opt, text="创建桌面快捷方式",
                    variable=shortcut_var).pack(side="left", padx=12)
     tk.Checkbutton(opt, text="装完直接打开",
