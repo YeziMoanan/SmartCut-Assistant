@@ -9,20 +9,20 @@ permissions:
 
 jobs:
   test:
-    runs-on: windows-latest
+    runs-on: windows-2022
     timeout-minutes: 45
     env:
       QT_QPA_PLATFORM: offscreen
       PYTHONUTF8: "1"
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@v4.2.2
+      - uses: actions/setup-python@v5.6.0
         with:
-          python-version: "3.12"
+          python-version: "3.12.10"
           cache: pip
       - name: Install dependencies
         run: |
-          python -m pip install --upgrade pip
+          python -m pip --version
           python -m pip install -r requirements-dev.txt -c constraints-runtime.txt
           python -m pip check
       - name: Compile Python sources
@@ -37,3 +37,52 @@ jobs:
       - name: Validate Premiere panel JavaScript
         run: node --check .\pr_bridge\js\main.js
 
+      - name: Check ASR calls the pinned PyAV API
+        run: python -c "import io,wave,av; b=io.BytesIO(); w=wave.open(b,'wb'); w.setparams((1,2,16000,0,'NONE','none')); w.writeframes(bytes(640)); w.close(); b.seek(0); c=av.open(b,mode='r',metadata_errors='ignore'); assert c.streams.audio; c.close()"
+      - name: Provision checksum-pinned external media tools (CI only)
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'ffmpeg-tools.zip'
+          $url = 'https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-25-12-41/ffmpeg-N-129288-gc81e35cf2b-win64-gpl.zip'
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          if ((Get-Item $zip).Length -ne 205524259 -or (Get-FileHash $zip -Algorithm SHA256).Hash -ne 'ee17bc29170b6f1d6685985260900c57c92967aaaabaf6f2bc8c65b67d76b8c5') { throw 'Unexpected media test archive' }
+          $dest = Join-Path $env:RUNNER_TEMP 'external-media'
+          Expand-Archive -LiteralPath $zip -DestinationPath $dest
+          $pair = @(Get-ChildItem -LiteralPath $dest -Recurse -File -Filter ffmpeg.exe)
+          if ($pair.Count -ne 1 -or !(Test-Path (Join-Path $pair[0].DirectoryName 'ffprobe.exe'))) { throw 'Missing tool pair' }
+          "SMARTCUT_FFMPEG_DIR=$($pair[0].DirectoryName)" >> $env:GITHUB_ENV
+      - name: Render real dual-audio 2 / 10 / 50 / 100 / 200 cut cases
+        env:
+          SMARTCUT_REQUIRE_MEDIA_TEST: "1"
+        run: python -m unittest -v test_single_decode_renderer.RealTimelineRegressionTest
+  release-audit:
+    runs-on: windows-2022
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - uses: actions/setup-python@v5.6.0
+        with:
+          python-version: "3.12.10"
+      - name: Validate tracked inputs; build twice and compare
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -c "import subprocess,release_policy as p; tracked=set(subprocess.check_output(['git','ls-files','-z']).decode().split(chr(0))); missing=set(p.inventory('.')['files'])-tracked; assert not missing, sorted(missing)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $tagArgs = @()
+          if ($env:GITHUB_REF_TYPE -eq 'tag') { $tagArgs = @('--expect-tag', $env:GITHUB_REF_NAME) }
+          foreach ($dir in 'first','second') {
+            python make_release.py --output "dist/$dir" @tagArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $a = (Get-ChildItem dist/first/*.zip).FullName
+          $b = (Get-ChildItem dist/second/*.zip).FullName
+          if ((Get-FileHash -LiteralPath $a).Hash -ne (Get-FileHash -LiteralPath $b).Hash) { throw 'Non-reproducible ZIP' }
+          python make_release.py --verify $a
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4.6.2
+        with:
+          name: audited-source-bootstrap
+          path: dist/first/*
+          if-no-files-found: error

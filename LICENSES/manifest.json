@@ -18,7 +18,7 @@
       "bin/",
       "models/"
     ],
-    "offline_binary_release_gate": "LICENSES/manifest.json complete=true is required before publishing an EXE/_internal or other bundled native-runtime release."
+    "offline_binary_release_gate": "Unsupported. The public builder accepts only source-bootstrap and never redistributes wheels or native runtimes."
   },
   "complete": false,
   "components": [
@@ -44,13 +44,13 @@
     },
     {
       "name": "av",
-      "version": "19.0.2",
+      "version": "16.1.0",
       "type": "python-distribution",
       "declared_license": "BSD-3-Clause",
       "license_files": [
         "LICENSES/python/av/LICENSE.txt"
       ],
-      "installed_metadata_sha256": "66ed3fb9e04454a41d03f674d6a564ae17b823e2e09c0c808144f8f77badf535"
+      "installed_metadata_sha256": "09eda47806c970324d4022728f40a1b4825e5c561730336813945946a44e757c"
     },
     {
       "name": "cffi",
@@ -690,11 +690,11 @@
     },
     {
       "name": "PyAV and linked FFmpeg libraries",
-      "version": "19.0.2",
+      "version": "16.1.0",
       "type": "native-runtime",
       "complete": false,
       "reason": "PyAV 自身 BSD 文本已收集，但 wheel 链接的 FFmpeg 构建选项、对应许可证和源码提供方式尚未核对。",
-      "source": "installed av 19.0.2 wheel",
+      "source": "PyPI: av-16.1.0-cp312-cp312-win_amd64.whl (SHA256 f49243b1d27c91cd8c66fdba90a674e344eb8eb917264f36117bf2b6879118fd)",
       "license_files": [
         "LICENSES/python/av/LICENSE.txt"
       ],
@@ -787,7 +787,7 @@
     },
     {
       "name": "PyAV and linked FFmpeg libraries",
-      "version": "19.0.2",
+      "version": "16.1.0",
       "reason": "PyAV 自身 BSD 文本已收集，但 wheel 链接的 FFmpeg 构建选项、对应许可证和源码提供方式尚未核对。"
     },
     {

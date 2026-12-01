@@ -41,7 +41,7 @@ class ReleaseBootstrapTests(unittest.TestCase):
                 ):
                     member = prefix + relative
                     self.assertIn(member, names)
-                    self.assertEqual((source_root / relative).read_bytes(),
+                    self.assertEqual(make_release.canonical_bytes(relative, (source_root / relative).read_bytes()),
                                      package.read(member), relative)
                 binary_members = [
                     name for name in names
@@ -71,8 +71,7 @@ class ReleaseBootstrapTests(unittest.TestCase):
         constraints = (root / "constraints-runtime.txt").read_text(encoding="utf-8")
         self.assertIn("faster-whisper==", constraints)
         self.assertIn("PySide6==", constraints)
-        source = (root / "make_release.py").read_text(encoding="utf-8")
-        self.assertIn('excluded_dirs={"bin"}', source)
+        self.assertFalse(any("/bin/" in f for f in make_release.INCLUDE))
 
     def test_source_bootstrap_does_not_require_binary_manifest_completion(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -93,7 +92,7 @@ class ReleaseBootstrapTests(unittest.TestCase):
             self.assertEqual([], make_release.publication_metadata_issues(base=temp))
             binary_issues = make_release.publication_metadata_issues(
                 base=temp, with_app_bundle=True)
-            self.assertTrue(any("complete=true" in issue for issue in binary_issues))
+            self.assertTrue(any("source-bootstrap" in issue for issue in binary_issues))
 
 
 if __name__ == "__main__":

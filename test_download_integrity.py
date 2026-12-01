@@ -29,25 +29,13 @@ class _Response:
 
 
 class DownloadIntegrityTests(unittest.TestCase):
-    def test_ffmpeg_source_is_immutable_and_hash_pinned(self):
-        self.assertEqual(1, len(installer.FFMPEG_SOURCES))
-        url, _label, size, digest = installer.FFMPEG_SOURCES[0]
-        self.assertIn("autobuild-2026-11-25-12-41", url)
-        self.assertNotIn("/latest/", url)
-        self.assertEqual(205524259, size)
-        self.assertEqual(64, len(digest))
-
-    def test_ffmpeg_verifier_rejects_wrong_size_and_hash(self):
-        with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / "ffmpeg.zip"
-            path.write_bytes(b"verified payload")
-            digest = hashlib.sha256(path.read_bytes()).hexdigest()
-            self.assertTrue(installer._verified_download(
-                str(path), path.stat().st_size, digest))
-            self.assertFalse(installer._verified_download(
-                str(path), path.stat().st_size + 1, digest))
-            self.assertFalse(installer._verified_download(
-                str(path), path.stat().st_size, "0" * 64))
+    def test_missing_external_media_tools_gives_configuration_hint(self):
+        import media_tools
+        with mock.patch.object(media_tools, "resolve_tools", side_effect=media_tools.MediaToolsError("missing")):
+            available, detail = installer.media_tool_status()
+        self.assertFalse(available)
+        self.assertIn("ffprobe", detail)
+        self.assertIn("设置", detail)
 
     def test_llama_archives_are_size_and_hash_pinned(self):
         self.assertEqual(3, len(setup_llm.ZIPS))

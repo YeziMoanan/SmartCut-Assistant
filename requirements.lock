@@ -3,7 +3,7 @@
 # Produce wheel hashes in a clean release CI before claiming reproducible installs.
 altgraph==0.17.5  # installed-metadata-sha256=c9ea3aee795daf070e68ec04a75636dafd4675178a9d72d5db57667dba2c5475
 anyio==4.16.0  # installed-metadata-sha256=7454f35f7df09c9640e96dd813c8e7c58e68cf836ebf4f00666ad4b428f34aeb
-av==19.0.2  # installed-metadata-sha256=66ed3fb9e04454a41d03f674d6a564ae17b823e2e09c0c808144f8f77badf535
+av==16.1.0  # installed-metadata-sha256=09eda47806c970324d4022728f40a1b4825e5c561730336813945946a44e757c
 cffi==2.1.1  # installed-metadata-sha256=ba532cd8956ba0da95f39909f1ae34e9d97f283ebf8a3f2368befa2a35f184b1
 click==8.5.1  # installed-metadata-sha256=39e08a0bb7eb8ed9fab6a9878cff45db57f5be732d8ef75cbfd1623c810dcaf6
 colorama==0.4.6  # installed-metadata-sha256=676cdab5b5626e406a687a6f7260a16625d6f127c95632cb6fd65f4085eb0024

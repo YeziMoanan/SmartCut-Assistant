@@ -1,4 +1,8 @@
-# SmartCut 智能剪辑助手 v1.1.6
+# 当前工作树（未发布，基于 v1.1.6）
+
+正式入口统一，安装器只检测用户已有 FFmpeg 与 ffprobe，缺少时可继续进入设置。公开构建只接受源码清单。以下为历史记录；当前安装步骤见 [安装指南](docs/安装指南.md)。
+
+## 历史：SmartCut 智能剪辑助手 v1.1.6
 
 这是 Windows 安装入口兼容补丁。GitHub Release 仍提供 **source-bootstrap ZIP**：包含源码、教程、自动安装器和 Premiere 插件源码，不直接携带 EXE、Python 运行时、FFmpeg、模型或用户配置。
 

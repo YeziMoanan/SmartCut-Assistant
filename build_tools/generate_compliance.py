@@ -40,8 +40,8 @@ DEFAULT_DISTRIBUTION_SCOPE = {
         "models/",
     ],
     "offline_binary_release_gate": (
-        "LICENSES/manifest.json complete=true is required before publishing "
-        "an EXE/_internal or other bundled native-runtime release."
+        "Unsupported. The public builder accepts only source-bootstrap "
+        "and never redistributes wheels or native runtimes."
     ),
 }
 LICENCE_NAMES = re.compile(

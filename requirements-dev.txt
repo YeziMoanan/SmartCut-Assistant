@@ -1,4 +1,2 @@
-# Build dependencies; runtime dependencies are kept in requirements.txt.
+# CI and the public source builder need no additional packaging runtime.
 -r requirements.txt
-PyInstaller==6.22.3
-pyinstaller-hooks-contrib==2026.10

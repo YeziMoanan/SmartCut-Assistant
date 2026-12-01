@@ -2,7 +2,7 @@
 # Keep these versions aligned with the release-tested environment so a new
 # computer changes speed with its hardware, not the editing/subtitle behavior.
 anyio==4.16.0
-av==19.0.2
+av==16.1.0
 cffi==2.1.1
 click==8.5.1
 colorama==0.4.6

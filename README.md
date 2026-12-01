@@ -17,11 +17,11 @@ SmartCut 是面向长视频、录播和游戏实况的 Windows 智能剪辑工�
 ## Windows 快速开始
 
 推荐 Python 3.12、Windows 10/11 64 位。
-默认 GitHub Release 提供“源码 + 自动安装器”ZIP，不直接携带 EXE、`_internal`、虚拟环境、FFmpeg 或模型。这样既能让接收者解压后安装使用，也避免把未经完整再分发审计的 Qt/FFmpeg 等二进制混入公开包。
+本工作树只构建 **source-bootstrap ZIP**：源码、自动安装器、Premiere 扩展源码和教程。FFmpeg、ffprobe、原生 DLL、PyAV/OpenCV wheel 与模型不随此 ZIP 分发。
 
-1. 下载 Release ZIP 并完整解压。
-2. 双击 `安装并启动.bat`。脚本会自动准备 Python、依赖、FFmpeg、当前语音模型、当前本地语言模型和 Premiere 插件，随后启动软件。没有 winget 时会从 Python 官网下载官方安装器并验证数字签名，不需要用户手动补 Python。首次安装需要联网，耗时取决于网络和所选模型。
-3. 需要选择安装目录时，双击 `安装到指定目录.bat`。
+1. 完整解压 ZIP，双击 `安装并启动.bat`。自选安装目录可用 `安装到指定目录.bat`。首次配置 Python、依赖和所选模型需要联网。
+2. 准备同一构建的 FFmpeg、ffprobe，在软件设置里选择两者所在目录；已有两者在 PATH 上则可直接检测。安装器不会下载、复制这两个程序或改变 PATH，缺少工具时仍可打开设置。
+3. 媒体任务前运行检测。外部工具由用户管理；Python 依赖在用户机器由 pip 安装，部分 wheel 本身依赖媒体库，两者来源不同。
 
 也可以在 PowerShell 执行：
 
@@ -54,6 +54,8 @@ powershell -ExecutionPolicy Bypass -File .\setup_windows.ps1 -Check
 
 ## 文档
 
+- [入口和旧版本迁移](docs/单一入口迁移.md)
+
 - [安装指南](docs/安装指南.md)
 - [Premiere 插件](docs/Premiere插件.md)
 - [API 模型配置](docs/API模型.md)
@@ -64,7 +66,7 @@ powershell -ExecutionPolicy Bypass -File .\setup_windows.ps1 -Check
 - [安全政策](SECURITY.md)
 - [更新记录](CHANGELOG.md)
 - [v1.1.6 发行说明](RELEASE_NOTES.md)
-- [开源发布与离线包说明](OPEN_SOURCE_DECISIONS.md)
+- [开源发布范围](OPEN_SOURCE_DECISIONS.md)
 
 使用 AI 帮助二次开发时，可先把 [开发与构建](docs/开发与构建.md) 交给 AI；其中包含模块入口、岗位合同、时间坐标、API 适配、Premiere 通信、测试选择与可直接使用的协作提示模板。
 
@@ -78,7 +80,7 @@ powershell -ExecutionPolicy Bypass -File .\setup_windows.ps1 -Check
 .\.venv\Scripts\python.exe -m unittest discover -q
 ```
 
-部分完整链路测试需要 FFmpeg、模型文件、Premiere 或真实素材。发布前请按 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) 检查。默认 source-bootstrap ZIP 必须提供项目 `LICENSE`、锁定依赖、SBOM、安装说明和隐私扫描；如果发布 EXE、`_internal`、运行时、FFmpeg 或模型等离线二进制，还必须让 `LICENSES/manifest.json` 对实际载荷达到 `complete=true`。可运行 `python build_tools/generate_compliance.py` 收集当前环境中的真实材料；任何未核实项都必须继续保持未完成。
+完整链路测试需要真实媒体工具、模型或 Premiere。发行前按 [发布检查清单](RELEASE_CHECKLIST.md) 核对最终 ZIP 与 SHA256；`build_tools/release-files.json` 是允许清单，新增运行模块必须登记。所有离线载荷选项均已取消。
 
 公开仓库和发行包只携带 `kb/01_*.txt` 至 `kb/10_*.txt` 的项目基础词库。本机从第三方模组 JAR 生成的大型词库可能包含私人路径且没有完整再分发授权，已默认排除；用户可从自己合法持有的模组目录本地生成。
 
@@ -86,7 +88,7 @@ powershell -ExecutionPolicy Bypass -File .\setup_windows.ps1 -Check
 
 本项目自有源代码采用 [MIT License](LICENSE) 开源。MIT 允许使用、复制、修改、发布、分发、再许可和销售，但必须保留版权与许可证声明。第三方组件继续遵守各自许可证，摘要见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，完整文本由 `LICENSES/` 自动归档。
 
-公开 GitHub 源码仓库默认不包含 EXE、`_internal`、模型、素材、日志、用户设置和工作目录。发布带第三方 DLL 的 Windows 成品包属于另一项分发工作，需要通过项目现有的第三方清单门禁；这不影响先公开 MIT 源代码。
+公开 GitHub 源码仓库默认不包含 EXE、`_internal`、模型、素材、日志、用户设置和工作目录。当前构建仅支持源码 ZIP，第三方 DLL 和 wheel 不随包发布。
 
 ## 版权与贡献
 

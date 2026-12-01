@@ -101,7 +101,7 @@ class OneClickInstallerTests(unittest.TestCase):
         self.assertNotIn("for %%", batch.lower())
         self.assertIn('setup_windows.ps1', batch)
         self.assertIn("[switch]$NoPremierePlugin", setup)
-        self.assertIn("'--run-script'", setup)
+        self.assertNotIn("$packagedReady", setup)
         self.assertIn("3.12.10", setup)
         self.assertIn("Python Software Foundation", setup)
         self.assertIn("$process.ExitCode", setup)

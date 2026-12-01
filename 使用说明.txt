@@ -44,8 +44,8 @@
 | 语音识别 turbo（可选） | models\large-v3-turbo-full\ | 约 1.5 GB | 快、略糙 | 同上（自动下载） |
 | 本地大模型 Qwen3-4B（快速档） | models\llm\Qwen3-4B-…gguf | 2.33 GB | 语义/剧本变慢 | 菜单 工具 → 本地模型… → 点「下载」 |
 | 本地大模型 Qwen3-8B（精细档） | models\llm\Qwen3-8B-Q4_K_M.gguf | 4.68 GB | 同上 | 同上 |
-| 模型推理器 llama.cpp | bin\llama\ | 约 798 MB | 语义/剧本/导演全失效 | 双击「安装到指定目录.bat」重装（默认带） |
-| FFmpeg | bin\ffmpeg.exe、bin\ffprobe.exe | 约 100 MB | 不能剪、不能抽音轨 | 重装时默认带 |
+| 模型推理器 llama.cpp | bin\llama\ | 约 798 MB | 语义/剧本/导演全失效 | 按所选模型进行本地安装 |
+| FFmpeg / ffprobe | 用户设置的外部目录或 PATH | 按用户构建 | 不能剪、不能抽音轨 | 设置中配置并重新检测 |
 | Python 运行环境 | .venv\ | 约 3 GB | 程序起不来 | 重装时自动建 |
 | BGM 曲库（可选） | 自选 mp3 文件夹 | 自定 | 只是没背景音乐 | 菜单 工具 → 设置… → BGM 曲库「选择…」 |
 
@@ -63,19 +63,14 @@
 
     --dir <目录>     安装到哪（默认同目录下新建）
     --silent         不弹界面
-    --no-bin         不复制 ffmpeg
-    --no-llama       不复制 bin\llama（省 800 MB，但索引会缺语义分/剧本，不建议）
     --no-model       不预先下载语音模型
     --no-shortcut    不建桌面快捷方式
     --force          目标目录已有东西也强制覆盖
     --launch         装完直接启动
 
-安装器默认会复制：程序本体、bin（ffmpeg + llama）、conf 干净配置、
-venv（环境已建好就直接用）；models 里有模型就一起带过去。
-
-绿色版：整个安装目录可以整体拷到别的盘/别的机器（同系统、同显卡驱动前提下）。
-卸载：删掉安装目录即可（不写注册表、不写 AppData）。
-
+指定目录安装器只复制发行清单中的文件；不复制虚拟环境、模型或媒体程序。
+首次安装需要联网获取 Python 依赖和所选模型。FFmpeg/ffprobe 由用户单独配置。
+更新与回滚步骤见 docs/安装指南.md。
 
 四、目录里都是什么（想查问题时才需要看）
 --------------------------------------------------------
@@ -95,7 +90,7 @@ venv（环境已建好就直接用）；models 里有模型就一起带过去。
       judge.py / relevance.py / cutvalue.py / review.py   实验模块（默认没接）
       selftest_cut.py        功能自测（一条命令）
       conf\                  配置（settings.json、bgm.json、subtitle_style.json…）
-      bin\                   ffmpeg、llama
+      bin\                   用户安装的 llama
       models\                语音模型 + 大模型
       .venv\                 Python 环境
       logs\                  分析日志 index_*.log、界面报错 ui_errors.log
@@ -271,8 +266,8 @@ BGM 细节（段长、循环淡化、闪避开关）在 conf\bgm.json。
 
 十三、备份、恢复、迁移
 --------------------------------------------------------
-· 版本快照：每次改完代码运行 dev_finish.py 会存一份到 ..\_版本备份\vNNN_…
-  恢复：python version.py restore vNNN
+· 版本记录由 Git tag 保存，升级前备份个人配置和工作目录。
+  恢复：使用历史 tag 检出的独立目录，再恢复与版本匹配的设置、工作目录备份。
 · 迁移：整目录拷贝即可（绿色版）；换机器后第一次分析会自动下载/校验模型。
 · 卸载：删掉安装目录即可；桌面快捷方式手动删。
 

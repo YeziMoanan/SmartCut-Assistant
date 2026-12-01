@@ -29,22 +29,26 @@ def _load_target_installer():
     return module
 
 
-def _make_target_package(root, module, packaged=True):
-    files = list(module.REQUIRED_PROGRAM_FILES)
-    if packaged:
-        files += ["智能剪辑助手.exe", "_internal/python314.dll",
-                  "_internal/base_library.zip", "_internal/ctranslate2/models/data.bin"]
-    for relative in files:
-        path = root / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(("new:" + relative).encode("utf-8"))
+def _make_target_package(root, module):
+    import release_policy as policy
+    required = sorted(set(module.REQUIRED_PROGRAM_FILES) | policy.ASSETS | {"conf/autocut.json"})
+    for name in required:
+        dst = root / name
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if name in policy.ASSETS:
+            shutil.copyfile(ROOT / name, dst)
+        else:
+            dst.write_text("fixture", encoding="utf-8")
+    rules = policy.inventory(ROOT)
+    rules["files"] = required
+    (root / policy.INVENTORY).write_text(json.dumps(rules), encoding="utf-8")
 
 
 class ProductReleaseTests(unittest.TestCase):
     def test_product_metadata_is_canonical(self):
         self.assertEqual("SmartCut 智能剪辑助手", product_info.PRODUCT_NAME)
         self.assertEqual("SmartCutAssistant", product_info.PRODUCT_ID)
-        self.assertEqual("1.1.6", product_info.VERSION)
+        self.assertRegex(product_info.VERSION, r"^\d+\.\d+\.\d+$")
         self.assertIn("瓜子神教大主教", product_info.COPYRIGHT)
         self.assertIn("不无聊的子枫哥", product_info.COPYRIGHT)
         self.assertNotIn("DeepSeek", product_info.COPYRIGHT)
@@ -69,14 +73,17 @@ class ProductReleaseTests(unittest.TestCase):
                                 "%s -> %s" % (relative, target))
 
     def test_ui_has_real_tutorial_and_subtitle_actions(self):
-        cards = (ROOT / "cards_ui.py").read_text(encoding="utf-8")
-        autoedit = (ROOT / "ui_autoedit.py").read_text(encoding="utf-8")
-        self.assertNotIn("self._stub(", cards)
-        self.assertNotIn("def _stub(", cards)
-        self.assertIn('self.quick_sub("srt")', cards)
-        self.assertIn('self.quick_sub("ass")', cards)
-        self.assertNotIn("使用说明.txt", autoedit)
-        self.assertNotIn("待改记录.md", autoedit)
+        import ast
+        window = (ROOT / "ui_main.py").read_text(encoding="utf-8")
+        actions = (ROOT / "ui_index_actions.py").read_text(encoding="utf-8")
+        self.assertIn('actions.quick_sub(self, "srt")', window)
+        self.assertIn('actions.quick_sub(self, "ass")', window)
+        self.assertIn("sd.write_srt", actions)
+        self.assertIn("sd.write_ass", actions)
+        for filename in ("cards_ui.py", "ui_autoedit.py", "autoedit_gui.py"):
+            tree = ast.parse((ROOT / filename).read_text(encoding="utf-8"))
+            self.assertFalse(any(isinstance(n, ast.ClassDef) and "MainWindow" in n.name
+                                 for n in ast.walk(tree)), filename)
 
     def test_runtime_requirements_cover_imported_optional_features(self):
         text = (ROOT / "requirements.txt").read_text(encoding="utf-8").lower()
@@ -84,7 +91,7 @@ class ProductReleaseTests(unittest.TestCase):
                         "onnxruntime", "pillow", "pyclipper", "shapely"):
             self.assertIn(package, text)
         self.assertNotIn("pyinstaller", text)
-        self.assertIn("pyinstaller", (ROOT / "requirements-dev.txt").read_text(
+        self.assertNotIn("pyinstaller", (ROOT / "requirements-dev.txt").read_text(
             encoding="utf-8").lower())
 
     def test_missing_command_returns_diagnostic_instead_of_crashing(self):
@@ -136,165 +143,43 @@ class ProductReleaseTests(unittest.TestCase):
             self.assertFalse(installer.ensure_deps())
             run.assert_not_called()
 
-    def test_target_installer_skips_private_and_generated_files(self):
+    def test_source_installer_copies_only_declared_sources_and_preserves_user_data(self):
         module = _load_target_installer()
         with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            for relative in ("app_main.py", "conf/autocut.json", "conf/settings.json",
-                             "conf/llm.json", "conf/bgm.json", "conf/director_memory.json",
-                             "conf/editor_model_private.json", "data/task.json",
-                             "工作目录/private.txt", "_诊断/error.txt",
-                             "智能剪辑助手.exe", "_internal/python314.dll",
-                             "_internal/base_library.zip", "_internal/ctranslate2/models/data.bin",
-                             "_internal_旧备份/runtime.dll", "一次备份/old.py", "docs/help.md"):
-                path = root / relative
+            source, target = Path(temp, "source"), Path(temp, "installed")
+            _make_target_package(source, module)
+            for rel in ("bin/ffmpeg.exe", "dist/av.whl", "cache.bin", "conf/settings.json"):
+                path = source / rel
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text("x", encoding="utf-8")
-            files = {Path(item).as_posix() for item in module.scan_package(
-                str(root), with_bin=False, with_runtime=False, with_models=False)}
-            self.assertIn("app_main.py", files)
-            self.assertIn("conf/autocut.json", files)
-            self.assertIn("docs/help.md", files)
-            self.assertIn("智能剪辑助手.exe", files)
-            self.assertIn("_internal/python314.dll", files)
-            self.assertIn("_internal/base_library.zip", files)
-            self.assertIn("_internal/ctranslate2/models/data.bin", files)
-            self.assertNotIn("conf/settings.json", files)
-            self.assertNotIn("conf/llm.json", files)
-            self.assertNotIn("conf/bgm.json", files)
-            self.assertNotIn("conf/director_memory.json", files)
-            self.assertNotIn("conf/editor_model_private.json", files)
-            self.assertNotIn("data/task.json", files)
-            self.assertFalse(any("工作目录" in item or "备份" in item
-                                 or "_诊断" in item
-                                 for item in files))
-
-    def test_source_package_does_not_copy_orphan_internal(self):
-        module = _load_target_installer()
-        with tempfile.TemporaryDirectory() as temp:
-            source = Path(temp)
-            _make_target_package(source, module, packaged=False)
-            (source / "_internal").mkdir()
-            (source / "_internal/old.dll").write_bytes(b"orphan")
-            self.assertFalse(any(Path(item).parts[0] == "_internal"
-                                 for item in module.scan_package(str(source))))
-
-    def test_incomplete_executable_bundle_is_rejected_before_target_creation(self):
-        module = _load_target_installer()
-        for missing in ("_internal", "_internal/python314.dll",
-                        "_internal/base_library.zip", "智能剪辑助手.exe"):
-            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as temp:
-                source, target = Path(temp, "package"), Path(temp, "installed")
-                _make_target_package(source, module)
-                path = source / missing
-                if path.is_dir():
-                    shutil.rmtree(path)
-                elif missing.endswith(".exe"):
-                    path.write_bytes(b"")
-                else:
-                    path.unlink()
-                with mock.patch.object(module, "BASE", str(source)):
-                    result = module.install(str(target), do_setup=False,
-                                            progress=lambda *_: None)
-                self.assertEqual(1, result)
-                self.assertFalse(target.exists())
-
-    def test_executable_upgrade_replaces_whole_runtime_and_preserves_old_build(self):
-        module = _load_target_installer()
-        with tempfile.TemporaryDirectory() as temp:
-            source, target = Path(temp, "package"), Path(temp, "installed")
-            _make_target_package(source, module)
-            (target / "_internal").mkdir(parents=True)
-            (target / "_internal/stale.dll").write_bytes(b"old-runtime")
-            (target / "SmartCut 智能剪辑助手.exe").write_bytes(b"old-exe")
-            (target / "conf").mkdir()
-            (target / "conf/settings.json").write_text('{"private": true}', encoding="utf-8")
-            with mock.patch.object(module, "BASE", str(source)), \
-                    mock.patch.object(module.subprocess, "Popen") as launch:
-                result = module.install(str(target), do_setup=False, force=True,
-                                        with_runtime=False, launch=True,
-                                        progress=lambda *_: None)
-            self.assertEqual(0, result)
-            self.assertEqual((source / "智能剪辑助手.exe").read_bytes(),
-                             (target / "智能剪辑助手.exe").read_bytes())
-            self.assertFalse((target / "SmartCut 智能剪辑助手.exe").exists())
-            self.assertFalse((target / "_internal/stale.dll").exists())
-            self.assertTrue((target / "_internal/ctranslate2/models/data.bin").is_file())
-            self.assertIn('"private": true', (target / "conf/settings.json").read_text(encoding="utf-8"))
-            backups = list(target.glob("_安装备份_*"))
-            self.assertEqual(1, len(backups))
-            self.assertEqual(b"old-runtime", (backups[0] / "_internal/stale.dll").read_bytes())
-            self.assertEqual(b"old-exe", (backups[0] / "SmartCut 智能剪辑助手.exe").read_bytes())
-            launch.assert_called_once_with([str(target / "智能剪辑助手.exe")], cwd=str(target))
-
-    def test_copy_failure_returns_failure_and_keeps_old_runtime(self):
-        module = _load_target_installer()
-        for failed_file in ("python314.dll", "README.md"):
-            with self.subTest(failed_file=failed_file), tempfile.TemporaryDirectory() as temp:
-                source, target = Path(temp, "package"), Path(temp, "installed")
-                _make_target_package(source, module)
-                (target / "_internal").mkdir(parents=True)
-                (target / "_internal/old.dll").write_bytes(b"old-runtime")
-                (target / "智能剪辑助手.exe").write_bytes(b"old-exe")
-                original_copy = shutil.copy2
-
-                def fail_copy(src, dst, *args, **kwargs):
-                    if Path(src).name == failed_file:
-                        raise PermissionError("simulated locked destination")
-                    return original_copy(src, dst, *args, **kwargs)
-
-                messages = []
-                with mock.patch.object(module, "BASE", str(source)), \
-                        mock.patch.object(module.shutil, "copy2", side_effect=fail_copy):
-                    result = module.install(str(target), do_setup=False, force=True,
-                                            progress=messages.append)
-                self.assertEqual(1, result)
-                self.assertFalse(any("安装完成：" in line for line in messages))
-                self.assertEqual(b"old-exe", (target / "智能剪辑助手.exe").read_bytes())
-                self.assertEqual(b"old-runtime", (target / "_internal/old.dll").read_bytes())
-                self.assertFalse((target / "_internal/python314.dll").exists())
-
-    def test_replacement_failure_restores_matching_old_exe_and_internal(self):
-        module = _load_target_installer()
-        with tempfile.TemporaryDirectory() as temp:
-            source, target = Path(temp, "package"), Path(temp, "installed")
-            _make_target_package(source, module)
-            (target / "_internal").mkdir(parents=True)
-            (target / "_internal/old.dll").write_bytes(b"old-runtime")
-            (target / "智能剪辑助手.exe").write_bytes(b"old-exe")
-            original_replace = os.replace
-
-            def fail_activation(src, dst):
-                if "_安装暂存_" in str(src) and Path(src).name == "智能剪辑助手.exe":
-                    raise PermissionError("simulated activation failure")
-                return original_replace(src, dst)
-
-            with mock.patch.object(module, "BASE", str(source)), \
-                    mock.patch.object(module.os, "replace", side_effect=fail_activation):
-                result = module.install(str(target), do_setup=False, force=True,
-                                        progress=lambda *_: None)
-            self.assertEqual(1, result)
-            self.assertEqual(b"old-exe", (target / "智能剪辑助手.exe").read_bytes())
-            self.assertEqual(b"old-runtime", (target / "_internal/old.dll").read_bytes())
-            self.assertFalse((target / "_internal/python314.dll").exists())
-
-    def test_source_upgrade_retires_stale_executable_in_recoverable_backup(self):
-        module = _load_target_installer()
-        with tempfile.TemporaryDirectory() as temp:
-            source, target = Path(temp, "package"), Path(temp, "installed")
-            _make_target_package(source, module, packaged=False)
-            (target / "_internal").mkdir(parents=True)
-            (target / "_internal/old.dll").write_bytes(b"old-runtime")
-            (target / "智能剪辑助手.exe").write_bytes(b"old-exe")
+                path.write_bytes(b"private")
+            (target / "conf").mkdir(parents=True)
+            (target / "conf/settings.json").write_text("keep", encoding="utf-8")
+            (target / "智能剪辑助手.exe").write_bytes(b"old")
             with mock.patch.object(module, "BASE", str(source)):
-                result = module.install(str(target), do_setup=False, force=True,
-                                        progress=lambda *_: None)
-            self.assertEqual(0, result)
-            self.assertTrue((target / "app_main.py").is_file())
-            self.assertFalse((target / "智能剪辑助手.exe").exists())
-            self.assertFalse((target / "_internal").exists())
-            backup = next(target.glob("_安装备份_*"))
-            self.assertEqual(b"old-exe", (backup / "智能剪辑助手.exe").read_bytes())
+                self.assertEqual(0, module.install(str(target), do_setup=False, force=True,
+                                                   progress=lambda *_: None))
+            self.assertFalse((target / "bin").exists())
+            self.assertFalse((target / "dist").exists())
+            self.assertFalse((target / "cache.bin").exists())
+            self.assertEqual("keep", (target / "conf/settings.json").read_text(encoding="utf-8"))
+            self.assertEqual(b"old", next(target.glob("_安装备份_*/智能剪辑助手.exe")).read_bytes())
+
+    def test_failed_source_activation_restores_old_files(self):
+        module = _load_target_installer()
+        with tempfile.TemporaryDirectory() as temp:
+            source, target = Path(temp, "source"), Path(temp, "installed")
+            _make_target_package(source, module)
+            target.mkdir()
+            (target / "app_main.py").write_text("old", encoding="utf-8")
+            original = os.replace
+            def fail(src, dst):
+                if "_安装暂存_" in str(src) and Path(dst).name == "index.py":
+                    raise OSError("locked")
+                return original(src, dst)
+            with mock.patch.object(module, "BASE", str(source)), mock.patch.object(os, "replace", side_effect=fail):
+                self.assertEqual(1, module.install(str(target), do_setup=False, force=True,
+                                                   progress=lambda *_: None))
+            self.assertEqual("old", (target / "app_main.py").read_text(encoding="utf-8"))
 
     def test_incomplete_package_does_not_create_target(self):
         module = _load_target_installer()
@@ -377,11 +262,11 @@ class ProductReleaseTests(unittest.TestCase):
                 [], make_release.publication_metadata_issues(base=temp))
             model_issues = make_release.publication_metadata_issues(
                 base=temp, with_models=True)
-            self.assertTrue(any("LICENSES/models/MANIFEST.json" in issue
+            self.assertTrue(any("source-bootstrap" in issue
                                 for issue in model_issues))
             bin_issues = make_release.publication_metadata_issues(
                 base=temp, with_bin=True)
-            self.assertTrue(any("LICENSES/bin/MANIFEST.json" in issue
+            self.assertTrue(any("source-bootstrap" in issue
                                 for issue in bin_issues))
 
     def test_release_privacy_scan_blocks_private_paths_and_real_keys(self):
@@ -435,24 +320,13 @@ class ProductReleaseTests(unittest.TestCase):
                 checksum.read_text(encoding="ascii"),
             )
 
-    def test_windows_version_matches_product_info(self):
-        text = (ROOT / "build_tools/version_info.txt").read_text(encoding="utf-8")
-        self.assertIn(product_info.VERSION + ".0", text)
-        self.assertIn(product_info.PRODUCT_NAME, text)
-        self.assertIn(product_info.COPYRIGHT, text)
-
-    def test_pyinstaller_does_not_bundle_all_of_pyside(self):
-        source = (ROOT / "build_tools/build_app.py").read_text(encoding="utf-8")
-        self.assertNotIn('"--collect-submodules", "PySide6"', source)
-        for module in ("PySide6.QtCore", "PySide6.QtGui",
-                       "PySide6.QtWidgets", "PySide6.QtMultimedia",
-                       "PySide6.QtMultimediaWidgets"):
-            self.assertIn('"--hidden-import", "%s"' % module, source)
-        self.assertIn("def _check_qt_payload", source)
-        self.assertIn("def _prune_unused_qt_payload", source)
-        self.assertIn("Qt6WebEngineCore.dll", source)
-        self.assertIn("qtvirtualkeyboardplugin.dll", source)
-        self.assertIn("qpdf.dll", source)
+    def test_release_policy_rejects_nested_archives_and_renamed_dlls(self):
+        import release_policy
+        rules = release_policy.inventory(ROOT)
+        for name, data in (("deps/av.whl", b"bytes"), ("docs/example.md", b"MZ..."),
+                           ("docs/help.txt", b"PK" + bytes([3, 4])), ("libavcodec.so.60", b"x")):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                release_policy.check_member(name, data, rules)
 
     @unittest.skipUnless(os.name == "nt", "PowerShell bootstrap is Windows-only")
     def test_bootstrap_with_empty_path_and_no_python_is_non_destructive(self):
@@ -466,7 +340,7 @@ class ProductReleaseTests(unittest.TestCase):
             "function Test-Path { param($LiteralPath,$PathType) "
             "return [bool]($LiteralPath -match "
             "'(installer.py|product_info.py|requirements.txt|constraints-runtime.txt|"
-            "app_main.py|启动SmartCut.bat|__init__.py|decision.json|coords_matrix.json|"
+            "app_main.py|media_tools.py|state_store.py|启动SmartCut.bat|__init__.py|decision.json|coords_matrix.json|"
             "spec_manifest.json|editor_model.json)$') };"
             "$env:PATH=''; & '" + setup + "' -Check; exit $LASTEXITCODE"
         )
